@@ -1617,7 +1617,18 @@ export async function moderatorEditDelivery(
     if (h.layanan_kurir !== undefined)
       headerPatch.layanan_kurir = h.layanan_kurir?.trim() || null;
     if (h.rate_per_kg !== undefined) headerPatch.rate_per_kg = h.rate_per_kg || null;
-    if (h.uid_pic !== undefined) headerPatch.uid_pic = h.uid_pic || null;
+    if (h.uid_pic !== undefined) {
+      headerPatch.uid_pic = h.uid_pic || null;
+      // Kolom `pic` (nama) yang tampil di list harus ikut diganti.
+      if (h.uid_pic) {
+        const { data: picProfile } = await supabase
+          .from("profiles")
+          .select("nama")
+          .eq("id", h.uid_pic)
+          .single();
+        if (picProfile?.nama) headerPatch.pic = picProfile.nama;
+      }
+    }
     if (h.uid_receiver !== undefined) headerPatch.uid_receiver = h.uid_receiver || null;
 
     const { error: headerError } = await supabase
@@ -1681,6 +1692,255 @@ export async function moderatorEditDelivery(
   revalidatePath("/planning-supply");
   revalidatePath("/pr");
   return { success: true };
+}
+
+export type BulkDeliveryResult = {
+  id: number;
+  dlv_kode: string;
+  ok: boolean;
+  // Field yang benar-benar diubah, atau alasan gagal/dilewati.
+  message: string;
+};
+
+/**
+ * EDIT MASSAL DELIVERY (moderator, dari list Delivery).
+ *
+ * Hanya field yang TIDAK menyentuh stok / alokasi share stock / dokumen lain:
+ *  - PIC (uid_pic + nama `pic` yang tampil di list). Delivery cancelled dilewati.
+ *  - Penerima (uid_receiver). Delivery completed/cancelled/sudah TTD dilewati.
+ *  - Status pengiriman (tracking_status): maju/mundur ke tahap mana saja
+ *    (created..delivered), sama dengan override moderator per dokumen
+ *    (updateDeliveryTrackingModerator). "completed" TIDAK bisa diset karena
+ *    hanya lewat finalizeDelivery (stok masuk gudang tujuan + pemenuhan MR +
+ *    ss_status). Catatan tracking opsional: diisi = menimpa, kosong = catatan
+ *    lama tetap.
+ * Item/qty & info logistik TIDAK ada di sini (itu mengubah stok/alokasi) --
+ * pakai Edit Delivery per dokumen.
+ *
+ * Guard sama dengan edit per dokumen: MR sumber / item scheduled yang
+ * ter-FREEZE menahan perubahan. Update dikunci kondisional supaya tidak
+ * menimpa delivery yang baru saja difinalisasi/dibatalkan request lain.
+ * Setiap delivery yang berubah dicatat di moderator_edit_logs.
+ */
+export async function bulkUpdateDeliveries(
+  dlvIds: number[],
+  payload: {
+    uid_pic?: string | null;
+    uid_receiver?: string | null;
+    tracking_status?: string;
+    tracking_note?: string;
+    reason?: string;
+  },
+): Promise<{ error: string } | { success: true; results: BulkDeliveryResult[] }> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { error: "Session expired." };
+
+  const { data: roleRows } = await supabase
+    .from("user_roles")
+    .select("roles(name)")
+    .eq("user_id", user.id);
+  const isModerator = (roleRows || []).some((r: any) => r?.roles?.name === "moderator");
+  if (!isModerator) return { error: "Hanya moderator yang dapat mengedit Delivery secara massal." };
+
+  const ids = Array.from(new Set((dlvIds || []).map(Number).filter((n) => Number.isInteger(n) && n > 0)));
+  if (ids.length === 0) return { error: "Pilih minimal satu Delivery." };
+  if (ids.length > 200) return { error: "Maksimal 200 Delivery per edit massal." };
+
+  const setPic = payload.uid_pic !== undefined;
+  const setReceiver = payload.uid_receiver !== undefined;
+  const setTracking = payload.tracking_status !== undefined;
+  if (!setPic && !setReceiver && !setTracking)
+    return { error: "Pilih PIC, Penerima, dan/atau Status Pengiriman yang ingin diubah." };
+  if (setPic && !payload.uid_pic) return { error: "Pilih PIC." };
+  if (setReceiver && !payload.uid_receiver) return { error: "Pilih penerima." };
+  if (setTracking && !DELIVERY_TRACKING_ORDER.includes(payload.tracking_status as string))
+    return { error: "Status pengiriman tidak valid (Selesai Final hanya lewat konfirmasi terima)." };
+  const trackingNote = setTracking ? payload.tracking_note?.trim() || null : null;
+  if (trackingNote && trackingNote.length > 1000)
+    return { error: "Catatan tracking maksimal 1000 karakter." };
+
+  // Validasi user tujuan: harus ada & aktif.
+  const targetUids = Array.from(
+    new Set(
+      [setPic ? payload.uid_pic : null, setReceiver ? payload.uid_receiver : null].filter(
+        Boolean,
+      ) as string[],
+    ),
+  );
+  const { data: targetProfiles } =
+    targetUids.length > 0
+      ? await supabase.from("profiles").select("id, nama, is_active").in("id", targetUids)
+      : { data: [] as any[] };
+  const profileById = new Map((targetProfiles || []).map((p: any) => [p.id, p]));
+  for (const uid of targetUids) {
+    const p = profileById.get(uid);
+    if (!p) return { error: "User yang dipilih tidak ditemukan." };
+    if (p.is_active === false) return { error: `User ${p.nama} sudah tidak aktif.` };
+  }
+  const picName = setPic ? (profileById.get(payload.uid_pic as string)?.nama ?? null) : null;
+
+  const { data: rows, error: fetchErr } = await supabase
+    .from("deliveries")
+    .select(
+      "id, dlv_kode, status, pic, uid_pic, uid_receiver, tracking_status, tracking_note, signature_receiver_id",
+    )
+    .in("id", ids);
+  if (fetchErr) return { error: fetchErr.message };
+
+  const { data: myProfile } = await supabase
+    .from("profiles")
+    .select("nama")
+    .eq("id", user.id)
+    .single();
+  const reason = payload.reason?.trim() || "";
+
+  const byId = new Map((rows || []).map((r: any) => [r.id, r]));
+  const results: BulkDeliveryResult[] = [];
+  const logs: any[] = [];
+  const mrFreezeCache = new Map<number, boolean>();
+
+  for (const id of ids) {
+    const dlv = byId.get(id);
+    if (!dlv) {
+      results.push({ id, dlv_kode: `#${id}`, ok: false, message: "Delivery tidak ditemukan." });
+      continue;
+    }
+    const received =
+      dlv.status === "completed" ||
+      dlv.tracking_status === "completed" ||
+      !!dlv.signature_receiver_id;
+    if (dlv.status === "cancelled") {
+      results.push({
+        id,
+        dlv_kode: dlv.dlv_kode,
+        ok: false,
+        message: "Delivery sudah dibatalkan — dilewati.",
+      });
+      continue;
+    }
+
+    const patch: Record<string, any> = {};
+    const notes: string[] = [];
+    if (setPic && (dlv.uid_pic ?? null) !== payload.uid_pic) {
+      patch.uid_pic = payload.uid_pic;
+      patch.pic = picName;
+    }
+    if (setReceiver && (dlv.uid_receiver ?? null) !== payload.uid_receiver) {
+      if (received) notes.push("Penerima dilewati: barang sudah diterima");
+      else patch.uid_receiver = payload.uid_receiver;
+    }
+    let trackingChanged = false;
+    if (setTracking) {
+      if (received) {
+        notes.push("Status pengiriman dilewati: barang sudah diterima");
+      } else {
+        if ((dlv.tracking_status ?? null) !== payload.tracking_status) {
+          patch.tracking_status = payload.tracking_status;
+          trackingChanged = true;
+        }
+        if (trackingNote && trackingNote !== (dlv.tracking_note ?? "").trim()) {
+          patch.tracking_note = trackingNote;
+          patch.tracking_note_updated_by = user.id;
+          patch.tracking_note_updated_at = new Date().toISOString();
+          trackingChanged = true;
+        }
+      }
+    }
+
+    if (Object.keys(patch).length === 0) {
+      results.push({
+        id,
+        dlv_kode: dlv.dlv_kode,
+        ok: notes.length === 0,
+        message: notes.length > 0 ? notes.join("; ") : "Tidak ada perubahan (sudah sama)",
+      });
+      continue;
+    }
+
+    // Guard freeze (sama dengan edit & tracking per dokumen): MR sumber atau
+    // item scheduled yang ter-freeze menahan perubahan delivery-nya.
+    let freezeError: string | null = null;
+    const mrIds = await getDeliverySourceMrIds(supabase, id);
+    for (const mrId of mrIds) {
+      let frozen = mrFreezeCache.get(mrId);
+      if (frozen === undefined) {
+        frozen = await evaluateMrFreeze(mrId);
+        mrFreezeCache.set(mrId, frozen);
+      }
+      if (frozen) {
+        freezeError = "Salah satu MR sumber sedang di-FREEZE. Unfreeze/reset MR dulu.";
+        break;
+      }
+    }
+    if (!freezeError) freezeError = await guardDeliveryItemFreeze(supabase, id);
+    if (freezeError) {
+      results.push({ id, dlv_kode: dlv.dlv_kode, ok: false, message: freezeError });
+      continue;
+    }
+
+    // Claim kondisional: jangan menimpa delivery yang baru saja difinalisasi
+    // (stok tujuan sudah bertambah) atau dibatalkan oleh request lain.
+    let updQuery = supabase
+      .from("deliveries")
+      .update({ ...patch, updated_at: new Date().toISOString() })
+      .eq("id", id)
+      .neq("status", "cancelled");
+    if ("uid_receiver" in patch || trackingChanged)
+      updQuery = updQuery.is("signature_receiver_id", null).neq("status", "completed");
+    const { data: updated, error: updErr } = await updQuery.select("id");
+    if (updErr) {
+      results.push({ id, dlv_kode: dlv.dlv_kode, ok: false, message: updErr.message });
+      continue;
+    }
+    if (!updated || updated.length === 0) {
+      results.push({
+        id,
+        dlv_kode: dlv.dlv_kode,
+        ok: false,
+        message: "Baru saja diselesaikan/dibatalkan oleh request lain. Muat ulang lalu coba lagi.",
+      });
+      continue;
+    }
+
+    const changed = [
+      "uid_pic" in patch ? "PIC" : null,
+      "uid_receiver" in patch ? "penerima" : null,
+      "tracking_status" in patch ? "status pengiriman" : null,
+      "tracking_note" in patch ? "catatan tracking" : null,
+    ].filter(Boolean) as string[];
+    results.push({
+      id,
+      dlv_kode: dlv.dlv_kode,
+      ok: true,
+      message: [`${changed.join(" & ")} diubah`, ...notes].join("; "),
+    });
+    const before = Object.fromEntries(Object.keys(patch).map((k) => [k, dlv[k] ?? null]));
+    logs.push({
+      doc_type: "delivery",
+      doc_id: id,
+      user_id: user.id,
+      user_nama: myProfile?.nama || user.email,
+      summary:
+        `Edit massal Delivery ${dlv.dlv_kode}: ${changed.join("/")}` +
+        ("tracking_status" in patch
+          ? ` (pengiriman: ${dlv.tracking_status ?? "-"} → ${patch.tracking_status})`
+          : "") +
+        (reason ? `. Alasan: ${reason}` : ""),
+      changes: { reason: reason || null, bulk: true, before, after: patch },
+    });
+  }
+
+  if (logs.length > 0) {
+    const { error: logErr } = await supabase.from("moderator_edit_logs").insert(logs);
+    if (logErr) console.error("bulkUpdateDeliveries log:", logErr.message);
+  }
+
+  revalidatePath("/deliveries");
+  revalidatePath("/share-stock");
+  return { success: true, results };
 }
 
 /**

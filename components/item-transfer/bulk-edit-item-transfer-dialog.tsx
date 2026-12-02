@@ -64,9 +64,9 @@ export type BulkEditItemTransferRow = {
   status: string;
 };
 
-type UserOption = { id: string; nama: string };
+export type UserOption = { id: string; nama: string };
 
-function UserPicker({
+export function UserPicker({
   users,
   value,
   onChange,

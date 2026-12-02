@@ -18,7 +18,15 @@ import {
   Package,
   User,
   Plus,
+  Pencil,
+  X,
 } from "lucide-react";
+import { Checkbox } from "@/components/ui/checkbox";
+import { useAuthStore } from "@/stores/auth-store";
+import {
+  BulkEditDeliveryDialog,
+  type BulkEditDeliveryRow,
+} from "@/components/delivery/bulk-edit-delivery-dialog";
 import { Input } from "@/components/ui/input";
 import { Content } from "@/components/content";
 import {
@@ -151,6 +159,56 @@ export default function DeliveriesPage() {
     null,
   );
   const [detailOpen, setDetailOpen] = useState(false);
+
+  // Edit massal (moderator). Pilihan bertahan saat ganti halaman, direset saat
+  // filter/pencarian berubah supaya tidak ada delivery tersembunyi ikut terubah.
+  const authProfile = useAuthStore((s) => s.profile);
+  const isModerator = (authProfile?.roles || []).some((r: any) => r?.name === "moderator");
+  const [selectedRows, setSelectedRows] = useState<Record<number, BulkEditDeliveryRow>>({});
+  const selectionKey = JSON.stringify([
+    debouncedSearch,
+    statusFilters,
+    locationFilters,
+    tujuanFilters,
+    trackingFilters,
+    shipmentFilters,
+    barangFilter,
+    dateFrom,
+    dateTo,
+  ]);
+  const [prevSelectionKey, setPrevSelectionKey] = useState(selectionKey);
+  if (selectionKey !== prevSelectionKey) {
+    setPrevSelectionKey(selectionKey);
+    setSelectedRows({});
+  }
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const selectedList = Object.values(selectedRows);
+  const pageAllSelected =
+    deliveries.length > 0 && deliveries.every((d) => selectedRows[d.id]);
+
+  const toSelectionRow = (d: any): BulkEditDeliveryRow => ({
+    id: d.id,
+    dlv_kode: d.dlv_kode,
+    status: d.status,
+    tracking_status: d.tracking_status ?? null,
+    signature_receiver_id: d.signature_receiver_id ?? null,
+  });
+  const toggleRow = (d: any, checked: boolean) =>
+    setSelectedRows((prev) => {
+      const next = { ...prev };
+      if (checked) next[d.id] = toSelectionRow(d);
+      else delete next[d.id];
+      return next;
+    });
+  const togglePage = (checked: boolean) =>
+    setSelectedRows((prev) => {
+      const next = { ...prev };
+      for (const d of deliveries) {
+        if (checked) next[d.id] = toSelectionRow(d);
+        else delete next[d.id];
+      }
+      return next;
+    });
 
   const fetchUserInfo = async () => {
     const {
@@ -540,6 +598,30 @@ export default function DeliveriesPage() {
       </Content>
 
       <Content>
+        {isModerator && selectedList.length > 0 && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2">
+            <span className="text-xs font-bold text-foreground">
+              {selectedList.length} Delivery dipilih
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 gap-1.5 text-xs font-semibold"
+                onClick={() => setSelectedRows({})}
+              >
+                <X className="h-3.5 w-3.5" /> Batal Pilih
+              </Button>
+              <Button
+                size="sm"
+                className="h-8 gap-1.5 text-xs font-bold"
+                onClick={() => setBulkEditOpen(true)}
+              >
+                <Pencil className="h-3.5 w-3.5" /> Edit Terpilih
+              </Button>
+            </div>
+          </div>
+        )}
         {columnOrder.isCustomOrder && (
           <ColumnOrderReset onReset={columnOrder.resetOrder} />
         )}
@@ -552,6 +634,16 @@ export default function DeliveriesPage() {
               onMove={columnOrder.moveColumn}
               className="hover:bg-transparent h-10"
             >
+              {isModerator && (
+                <TableHead className="w-10 pl-4">
+                  <Checkbox
+                    checked={pageAllSelected}
+                    onCheckedChange={(v) => togglePage(v === true)}
+                    disabled={loading || deliveries.length === 0}
+                    aria-label="Pilih semua di halaman ini"
+                  />
+                </TableHead>
+              )}
               {columnOrder.orderedColumns.map((column) => (
                 <ReorderableTableHead
                   key={column.id}
@@ -569,7 +661,7 @@ export default function DeliveriesPage() {
             {loading ? (
               Array.from({ length: limit }, (_, i) => (
                 <TableRow key={i}>
-                  <TableCell colSpan={5}>
+                  <TableCell colSpan={isModerator ? 6 : 5}>
                     <Skeleton className="h-8 w-full" />
                   </TableCell>
                 </TableRow>
@@ -577,7 +669,7 @@ export default function DeliveriesPage() {
             ) : deliveries.length === 0 ? (
               <TableRow>
                 <TableCell
-                  colSpan={5}
+                  colSpan={isModerator ? 6 : 5}
                   className="h-48 text-center text-muted-foreground/40 font-bold uppercase tracking-widest text-[11px]"
                 >
                   {activeFilters.length > 0 || debouncedSearch
@@ -592,6 +684,15 @@ export default function DeliveriesPage() {
                   className="group hover:bg-muted/30 transition-all border-b border-border/50 h-20 cursor-pointer"
                   onClick={() => handleRowClick(dlv.id)}
                 >
+                  {isModerator && (
+                    <TableCell className="pl-4" onClick={(e) => e.stopPropagation()}>
+                      <Checkbox
+                        checked={!!selectedRows[dlv.id]}
+                        onCheckedChange={(v) => toggleRow(dlv, v === true)}
+                        aria-label={`Pilih ${dlv.dlv_kode}`}
+                      />
+                    </TableCell>
+                  )}
                   {columnOrder.order.map((id) => (
                     <React.Fragment key={id}>{renderCell(dlv, id)}</React.Fragment>
                   ))}
@@ -631,6 +732,15 @@ export default function DeliveriesPage() {
         onOpenChange={setDetailOpen}
         onUpdate={fetchData}
       />
+
+      {isModerator && bulkEditOpen && (
+        <BulkEditDeliveryDialog
+          open={bulkEditOpen}
+          onOpenChange={setBulkEditOpen}
+          rows={selectedList}
+          onFinished={fetchData}
+        />
+      )}
     </>
   );
 }
