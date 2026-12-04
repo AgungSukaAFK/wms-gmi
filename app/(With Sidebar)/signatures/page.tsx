@@ -570,7 +570,7 @@ export default function SignatureManagerPage() {
               value={deletePassword}
               onChange={(e) => setDeletePassword(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") handleConfirmDelete();
+                if (e.key === "Enter" && !isDeleting) handleConfirmDelete();
               }}
             />
           </div>

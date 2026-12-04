@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,6 +39,7 @@ export function SignatureSelector({ value, onChange }: SignatureSelectorProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [password, setPassword] = useState("");
   const [verifying, setVerifying] = useState(false);
+  const passwordRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     fetchSignatures();
@@ -50,6 +51,13 @@ export function SignatureSelector({ value, onChange }: SignatureSelectorProps) {
       setPassword("");
     }
   }, [open, value, signatures]);
+
+  // Fokus langsung ke input password supaya user tinggal ketik lalu ENTER.
+  useEffect(() => {
+    if (!open || !selectedId) return;
+    const t = setTimeout(() => passwordRef.current?.focus(), 50);
+    return () => clearTimeout(t);
+  }, [open, selectedId]);
 
   const fetchSignatures = async () => {
     setLoading(true);
@@ -101,6 +109,12 @@ export function SignatureSelector({ value, onChange }: SignatureSelectorProps) {
     toast.success("Tanda tangan terverifikasi");
   };
 
+  const handlePasswordKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+    e.preventDefault();
+    if (!verifying) handleConfirm();
+  };
+
   return (
     <>
       <Button
@@ -114,8 +128,8 @@ export function SignatureSelector({ value, onChange }: SignatureSelectorProps) {
       </Button>
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-112.5 p-0 rounded-xl border-border shadow-2xl overflow-hidden">
-          <DialogHeader className="p-5 bg-muted/50 border-b border-border/60">
+        <DialogContent className="max-w-112.5 p-0 gap-0 rounded-xl border-border shadow-2xl overflow-hidden flex flex-col max-h-[calc(100dvh-2rem)]">
+          <DialogHeader className="shrink-0 p-5 pr-12 bg-muted/50 border-b border-border/60">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <div className="h-10 w-10 bg-blue-600 rounded-xl flex items-center justify-center shadow-lg shadow-blue-100">
@@ -145,7 +159,7 @@ export function SignatureSelector({ value, onChange }: SignatureSelectorProps) {
             </div>
           </DialogHeader>
 
-          <div className="p-5 space-y-5 max-h-125 overflow-y-auto bg-card">
+          <div className="flex-1 min-h-0 p-5 space-y-5 overflow-y-auto overscroll-contain bg-card">
             <div className="space-y-3">
               <Label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest pl-1">
                 Pilih Tanda Tangan
@@ -161,7 +175,7 @@ export function SignatureSelector({ value, onChange }: SignatureSelectorProps) {
                   </p>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-3">
+                <div className="grid grid-cols-1 gap-3 max-h-[min(320px,40dvh)] overflow-y-auto overscroll-contain pr-1 -mr-1">
                   {signatures.map((sig) => (
                     <button
                       key={sig.id}
@@ -209,11 +223,14 @@ export function SignatureSelector({ value, onChange }: SignatureSelectorProps) {
                 <Lock className="h-3 w-3" /> Password Signature
               </Label>
               <Input
+                ref={passwordRef}
                 type="password"
+                enterKeyHint="go"
                 placeholder="Masukkan password signature..."
                 className="h-10 border-border bg-muted/30 focus:bg-card text-sm font-medium"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                onKeyDown={handlePasswordKeyDown}
                 disabled={verifying || signatures.length === 0}
               />
             </div>
@@ -230,7 +247,7 @@ export function SignatureSelector({ value, onChange }: SignatureSelectorProps) {
             </Link>
           </div>
 
-          <DialogFooter className="p-5 bg-muted/30 border-t border-border/60 gap-2 sm:flex-row">
+          <DialogFooter className="shrink-0 p-5 bg-muted/30 border-t border-border/60 gap-2 sm:flex-row">
             <Button
               type="button"
               variant="ghost"

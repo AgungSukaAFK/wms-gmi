@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { createClient } from "@/lib/supabase/client";
 import {
   Dialog,
@@ -51,6 +51,7 @@ export function MRSignatureDialog({
   const [verifying, setVerifying] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [password, setPassword] = useState("");
+  const passwordRef = useRef<HTMLInputElement>(null);
 
   const fetchSignatures = async () => {
     setLoading(true);
@@ -82,6 +83,20 @@ export function MRSignatureDialog({
       setPassword(""); // Reset password when opening
     }
   }, [open]);
+
+  // Fokus langsung ke input password setelah tanda tangan terpilih,
+  // supaya user tinggal ketik password lalu tekan ENTER.
+  useEffect(() => {
+    if (!open || !selectedId) return;
+    const t = setTimeout(() => passwordRef.current?.focus(), 50);
+    return () => clearTimeout(t);
+  }, [open, selectedId]);
+
+  const handlePasswordKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+    e.preventDefault();
+    if (!verifying) handleConfirm();
+  };
 
   const handleConfirm = async () => {
     if (!selectedId) {
@@ -116,8 +131,8 @@ export function MRSignatureDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[450px] p-0 rounded-xl border-border shadow-2xl overflow-hidden">
-        <DialogHeader className="p-5 bg-muted/50 border-b border-border/60">
+      <DialogContent className="max-w-[450px] p-0 gap-0 rounded-xl border-border shadow-2xl overflow-hidden flex flex-col max-h-[calc(100dvh-2rem)]">
+        <DialogHeader className="shrink-0 p-5 pr-12 bg-muted/50 border-b border-border/60">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="h-10 w-10 bg-blue-600 rounded-xl flex items-center justify-center shadow-lg shadow-blue-100">
@@ -142,11 +157,11 @@ export function MRSignatureDialog({
           </div>
         </DialogHeader>
 
-        <div className="p-5 space-y-5 max-h-[500px] overflow-y-auto bg-card">
+        <div className="flex-1 min-h-0 p-5 space-y-5 overflow-y-auto overscroll-contain bg-card">
           <div className="space-y-3">
              <Label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest pl-1">Pilih Tanda Tangan</Label>
              {signatures.length > 0 ? (
-               <div className="grid grid-cols-1 gap-3">
+               <div className="grid grid-cols-1 gap-3 max-h-[min(320px,40dvh)] overflow-y-auto overscroll-contain pr-1 -mr-1">
                  {signatures.map((sig) => (
                    <button
                      key={sig.id}
@@ -197,12 +212,15 @@ export function MRSignatureDialog({
               <Label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest pl-1 flex items-center gap-1.5">
                 <Lock className="h-3 w-3" /> Password Signature
               </Label>
-              <Input 
+              <Input
+                ref={passwordRef}
                 type="password"
+                enterKeyHint="go"
                 placeholder="Masukkan password khusus signature..."
                 className="h-10 border-border bg-muted/30 focus:bg-card text-sm font-medium"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                onKeyDown={handlePasswordKeyDown}
                 disabled={verifying}
               />
               <p className="text-[9px] text-red-500 font-bold uppercase tracking-tighter flex items-center gap-1 mt-1 pl-1">
@@ -221,7 +239,7 @@ export function MRSignatureDialog({
           </div>
         </div>
 
-        <DialogFooter className="p-5 bg-muted/30 border-t border-border/60 gap-2 sm:flex-row">
+        <DialogFooter className="shrink-0 p-5 bg-muted/30 border-t border-border/60 gap-2 sm:flex-row">
           <Button
             variant="ghost"
             className="flex-1 h-10 text-muted-foreground/80 font-semibold text-sm hover:text-foreground/70 rounded-lg order-2 sm:order-1"
