@@ -24,6 +24,11 @@ type SpbItemPayload = {
   dtl_spb_part_name: string;
   dtl_spb_part_satuan: string;
   dtl_spb_qty: number;
+  // Sumber barang per item: false = Stok GMI, true = stok titipan vendor
+  // (konsinyasi) dtl_spb_vendor_id di gudang SPB -- lihat lib/spb-posting.ts.
+  // 1 SPB boleh campur item Stok GMI & Konsinyasi.
+  dtl_spb_is_consignment?: boolean;
+  dtl_spb_vendor_id?: number | null;
 };
 
 type CreateSpbPayload = {
@@ -41,10 +46,6 @@ type CreateSpbPayload = {
   spb_problem_remark?: string;
   spb_gudang?: string;
   cabang_id?: number;
-  // SPB Out Konsinyasi: barang keluar dari stok titipan vendor ini (bukan
-  // stok GMI) di gudang SPB -- lihat lib/spb-posting.ts.
-  spb_is_consignment?: boolean;
-  spb_vendor_id?: number | null;
   items: SpbItemPayload[];
 };
 
@@ -699,16 +700,31 @@ export async function createSpb(payload: CreateSpbPayload) {
     };
   }
 
+  const seenItemKeys = new Set<string>();
   for (const item of payload.items) {
     if (!item.part_id || !item.dtl_spb_qty || item.dtl_spb_qty <= 0) {
       return { error: "Semua item harus valid dan qty > 0." };
     }
+    if (item.dtl_spb_is_consignment && !item.dtl_spb_vendor_id) {
+      return { error: `Vendor konsinyasi wajib dipilih untuk item ${item.dtl_spb_part_number}.` };
+    }
+    const key = `${item.dtl_spb_is_consignment ? item.dtl_spb_vendor_id : 0}:${item.part_id}`;
+    if (seenItemKeys.has(key)) {
+      return { error: `Part ${item.dtl_spb_part_number} dengan sumber yang sama tercantum lebih dari sekali.` };
+    }
+    seenItemKeys.add(key);
   }
 
-  const isConsignment = Boolean(payload.spb_is_consignment);
-  if (isConsignment && !payload.spb_vendor_id) {
-    return { error: "Vendor konsinyasi wajib dipilih untuk SPB Konsinyasi." };
-  }
+  // Header = ringkasan sumber item: konsinyasi kalau ada item konsinyasi,
+  // vendor header diisi hanya kalau semua item konsinyasi dari 1 vendor.
+  const consignmentVendorIds = Array.from(
+    new Set(
+      payload.items
+        .filter((i) => i.dtl_spb_is_consignment)
+        .map((i) => Number(i.dtl_spb_vendor_id)),
+    ),
+  );
+  const isConsignment = consignmentVendorIds.length > 0;
 
   const masterUnit = await resolveMasterUnit(supabase, payload.spb_kode_unit);
   if (!masterUnit.unit) return { error: masterUnit.error };
@@ -738,7 +754,10 @@ export async function createSpb(payload: CreateSpbPayload) {
       completed_at: nowIsoStr,
       created_by: me.user.id,
       ...(isConsignment
-        ? { spb_is_consignment: true, spb_vendor_id: payload.spb_vendor_id }
+        ? {
+            spb_is_consignment: true,
+            spb_vendor_id: consignmentVendorIds.length === 1 ? consignmentVendorIds[0] : null,
+          }
         : {}),
     })
     .select()
@@ -754,6 +773,8 @@ export async function createSpb(payload: CreateSpbPayload) {
     dtl_spb_part_name: item.dtl_spb_part_name,
     dtl_spb_part_satuan: item.dtl_spb_part_satuan,
     dtl_spb_qty: item.dtl_spb_qty,
+    dtl_spb_is_consignment: Boolean(item.dtl_spb_is_consignment),
+    dtl_spb_vendor_id: item.dtl_spb_is_consignment ? item.dtl_spb_vendor_id : null,
   }));
 
   const { error: detailErr } = await supabase

@@ -949,10 +949,12 @@ export async function getRekonsilCandidates(params: {
   const { data: rows, error } = await supabase
     .from("spb_details")
     .select(
-      "id, spb_id, part_id, dtl_spb_part_number, dtl_spb_part_name, dtl_spb_part_satuan, dtl_spb_qty, dtl_spb_qty_returned, spb!inner(spb_no, spb_tanggal, spb_status, spb_is_deleted, cabang_id, spb_is_consignment, spb_vendor_id, spb_kode_unit)",
+      "id, spb_id, part_id, dtl_spb_part_number, dtl_spb_part_name, dtl_spb_part_satuan, dtl_spb_qty, dtl_spb_qty_returned, spb!inner(spb_no, spb_tanggal, spb_status, spb_is_deleted, cabang_id, spb_kode_unit)",
     )
-    .eq("spb.spb_is_consignment", true)
-    .eq("spb.spb_vendor_id", params.vendorId)
+    // Sumber barang per item: hanya item konsinyasi vendor ini (SPB boleh
+    // campur item Stok GMI / vendor lain).
+    .eq("dtl_spb_is_consignment", true)
+    .eq("dtl_spb_vendor_id", params.vendorId)
     .eq("spb.cabang_id", params.cabangId)
     .eq("spb.spb_is_deleted", false)
     .neq("spb.spb_status", "CANCELLED")

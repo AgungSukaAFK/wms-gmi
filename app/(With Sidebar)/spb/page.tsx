@@ -94,6 +94,8 @@ type SpbRow = {
   id: number;
   spb_no: string;
   spb_is_consignment?: boolean | null;
+  // Sumber barang per item (Stok GMI / Konsinyasi) -- SPB boleh campur.
+  details?: { dtl_spb_is_consignment?: boolean | null }[] | null;
   spb_no_wo?: string | null;
   spb_tanggal: string;
   spb_kode_unit?: string | null;
@@ -486,7 +488,9 @@ export default function SpbPage() {
             {row.spb_no}
             {row.spb_is_consignment && (
               <span className="ml-1.5 rounded border border-violet-300 bg-violet-50 px-1 text-[9px] font-bold uppercase text-violet-700 dark:bg-violet-900/30 dark:text-violet-300 dark:border-violet-800">
-                Konsinyasi
+                {(row.details || []).some((d) => d.dtl_spb_is_consignment === false)
+                  ? "Stok + Konsinyasi"
+                  : "Konsinyasi"}
               </span>
             )}
           </TableCell>

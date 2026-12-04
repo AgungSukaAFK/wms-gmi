@@ -60,7 +60,14 @@ type SpbItem = {
   dtl_spb_part_name: string;
   dtl_spb_part_satuan: string;
   dtl_spb_qty: number;
+  // Sumber barang per item: Stok GMI atau stok titipan vendor (konsinyasi).
+  dtl_spb_is_consignment: boolean;
+  dtl_spb_vendor_id: number | null;
+  vendor_name: string | null;
 };
+
+const itemKey = (i: { part_id: number; dtl_spb_is_consignment: boolean; dtl_spb_vendor_id: number | null }) =>
+  `${i.dtl_spb_is_consignment ? i.dtl_spb_vendor_id : 0}:${i.part_id}`;
 
 type ApprovalTemplateOption = {
   id: number;
@@ -119,11 +126,15 @@ export default function SpbCreatePage() {
 
   const [selectedPartId, setSelectedPartId] = useState<string>("");
 
-  const [stockMap, setStockMap] = useState<Record<number, number>>({});
-  // SPB Out Konsinyasi: barang keluar dari stok titipan vendor di gudang ini.
+  // Sumber barang dipilih PER ITEM: Stok GMI atau Konsinyasi (stok titipan
+  // vendor di gudang ini). 1 SPB boleh campur keduanya.
   const [isKonsinyasi, setIsKonsinyasi] = useState(false);
   const [vendor, setVendor] = useState<VendorOption | null>(null);
   const [regularStockMap, setRegularStockMap] = useState<Record<number, number>>({});
+  // Stok konsinyasi per vendor: { vendorId: { partId: qty } }.
+  const [vcStockByVendor, setVcStockByVendor] = useState<
+    Record<number, Record<number, number>>
+  >({});
 
   const [selectedQty, setSelectedQty] = useState("");
   const [items, setItems] = useState<SpbItem[]>([]);
@@ -203,51 +214,49 @@ export default function SpbCreatePage() {
         },
         {} as Record<number, number>,
       );
-      setStockMap(mapped);
       setRegularStockMap(mapped);
     }
 
     setMasterLoading(false);
   };
 
-  // Mode konsinyasi: kolom stok & pilihan part mengacu ke stok titipan vendor.
+  // Stok titipan vendor yang dipilih di panel Tambah Item (sekali per vendor).
   useEffect(() => {
-    if (!isKonsinyasi) {
-      setStockMap(regularStockMap);
-      return;
-    }
-    if (!vendor || !cabangId) {
-      setStockMap({});
-      return;
-    }
+    if (!vendor || !cabangId || vcStockByVendor[vendor.id]) return;
+    const vendorId = vendor.id;
     supabase
       .from("vendor_consignment_stock")
       .select("part_id, qty")
-      .eq("vendor_id", vendor.id)
+      .eq("vendor_id", vendorId)
       .eq("cabang_id", cabangId)
       .then(({ data }) => {
-        setStockMap(
-          ((data || []) as StockRow[]).reduce(
-            (acc, row) => {
-              acc[row.part_id] = row.qty;
-              return acc;
-            },
-            {} as Record<number, number>,
-          ),
+        const mapped = ((data || []) as StockRow[]).reduce(
+          (acc, row) => {
+            acc[row.part_id] = row.qty;
+            return acc;
+          },
+          {} as Record<number, number>,
         );
+        setVcStockByVendor((prev) => ({ ...prev, [vendorId]: mapped }));
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isKonsinyasi, vendor?.id, cabangId, regularStockMap]);
+  }, [vendor?.id, cabangId]);
 
+  const stockOf = (
+    partId: number,
+    konsinyasi: boolean,
+    vendorId: number | null | undefined,
+  ) =>
+    konsinyasi
+      ? (vendorId ? vcStockByVendor[vendorId]?.[partId] : undefined) ?? 0
+      : regularStockMap[partId] ?? 0;
+
+  // Ganti sumber barang hanya mempengaruhi item yang akan ditambahkan;
+  // item yang sudah ada di daftar tetap dengan sumbernya masing-masing.
   const switchMode = (konsinyasi: boolean) => {
     if (konsinyasi === isKonsinyasi) return;
     setIsKonsinyasi(konsinyasi);
-    setVendor(null);
     setSelectedPartId("");
-    if (items.length > 0) {
-      setItems([]);
-      toast.info("Daftar item direset karena jenis SPB berubah.");
-    }
   };
 
   useEffect(() => {
@@ -372,33 +381,45 @@ export default function SpbCreatePage() {
       return;
     }
 
-    if (items.some((i) => i.part_id === selectedPart.id)) {
-      toast.error("Part sudah ada di daftar.");
+    if (isKonsinyasi && !vendor) {
+      toast.error("Pilih vendor konsinyasi terlebih dahulu.");
       return;
     }
 
-    if (isKonsinyasi && qty > (stockMap[selectedPart.id] ?? 0)) {
-      toast.error(`Stok konsinyasi ${selectedPart.part_number} hanya ${stockMap[selectedPart.id] ?? 0}.`);
+    const newItem: SpbItem = {
+      part_id: selectedPart.id,
+      dtl_spb_part_number: selectedPart.part_number,
+      dtl_spb_part_name: selectedPart.part_name,
+      dtl_spb_part_satuan: selectedPart.part_satuan,
+      dtl_spb_qty: qty,
+      dtl_spb_is_consignment: isKonsinyasi,
+      dtl_spb_vendor_id: isKonsinyasi ? vendor!.id : null,
+      vendor_name: isKonsinyasi ? vendor!.vendor_name : null,
+    };
+
+    if (items.some((i) => itemKey(i) === itemKey(newItem))) {
+      toast.error(
+        isKonsinyasi
+          ? "Part dari vendor konsinyasi ini sudah ada di daftar."
+          : "Part dari Stok GMI sudah ada di daftar.",
+      );
       return;
     }
 
-    setItems((prev) => [
-      ...prev,
-      {
-        part_id: selectedPart.id,
-        dtl_spb_part_number: selectedPart.part_number,
-        dtl_spb_part_name: selectedPart.part_name,
-        dtl_spb_part_satuan: selectedPart.part_satuan,
-        dtl_spb_qty: qty,
-      },
-    ]);
+    const available = stockOf(selectedPart.id, isKonsinyasi, vendor?.id);
+    if (isKonsinyasi && qty > available) {
+      toast.error(`Stok konsinyasi ${selectedPart.part_number} hanya ${available}.`);
+      return;
+    }
+
+    setItems((prev) => [...prev, newItem]);
 
     setSelectedPartId("");
     setSelectedQty("");
   };
 
-  const removeItem = (partId: number) => {
-    setItems((prev) => prev.filter((i) => i.part_id !== partId));
+  const removeItem = (key: string) => {
+    setItems((prev) => prev.filter((i) => itemKey(i) !== key));
   };
 
   const onSubmit = async () => {
@@ -411,8 +432,6 @@ export default function SpbCreatePage() {
     if (!items.length) return toast.error("Tambahkan minimal 1 item.");
     if (!approvalTemplateId)
       return toast.error("Template tanda tangan wajib dipilih.");
-    if (isKonsinyasi && !vendor)
-      return toast.error("Pilih vendor konsinyasi.");
 
     setLoading(true);
 
@@ -429,9 +448,15 @@ export default function SpbCreatePage() {
       spb_problem_remark: remark || undefined,
       spb_gudang: gudang || undefined,
       cabang_id: cabangId || undefined,
-      spb_is_consignment: isKonsinyasi,
-      spb_vendor_id: isKonsinyasi ? vendor?.id : null,
-      items,
+      items: items.map((i) => ({
+        part_id: i.part_id,
+        dtl_spb_part_number: i.dtl_spb_part_number,
+        dtl_spb_part_name: i.dtl_spb_part_name,
+        dtl_spb_part_satuan: i.dtl_spb_part_satuan,
+        dtl_spb_qty: i.dtl_spb_qty,
+        dtl_spb_is_consignment: i.dtl_spb_is_consignment,
+        dtl_spb_vendor_id: i.dtl_spb_vendor_id,
+      })),
     });
 
     setLoading(false);
@@ -478,50 +503,6 @@ export default function SpbCreatePage() {
               disabled
             />
           </div>
-
-          <div className="space-y-2">
-            <Label>Sumber Barang</Label>
-            <div className="flex gap-2">
-              <Button
-                type="button"
-                variant={isKonsinyasi ? "outline" : "default"}
-                className="flex-1"
-                onClick={() => switchMode(false)}
-              >
-                Stok GMI
-              </Button>
-              <Button
-                type="button"
-                variant={isKonsinyasi ? "default" : "outline"}
-                className="flex-1"
-                onClick={() => switchMode(true)}
-              >
-                SPB Out Konsinyasi
-              </Button>
-            </div>
-          </div>
-
-          {isKonsinyasi && (
-            <div className="space-y-2">
-              <Label>Vendor Konsinyasi</Label>
-              <VendorPicker
-                value={vendor}
-                onChange={(v) => {
-                  setVendor(v);
-                  setSelectedPartId("");
-                  if (items.length > 0) {
-                    setItems([]);
-                    toast.info("Daftar item direset karena vendor berubah.");
-                  }
-                }}
-                stockCabangId={cabangId}
-                disabled={!cabangId}
-              />
-              <p className="text-xs text-muted-foreground">
-                Barang keluar dari stok titipan vendor ini dan nantinya direkonsil (BAST) sebagai dasar PO ke vendor.
-              </p>
-            </div>
-          )}
 
           <div className="space-y-2">
             <Label>Template Tanda Tangan</Label>
@@ -668,6 +649,53 @@ export default function SpbCreatePage() {
           <h3 className="text-sm font-semibold">Tambah Item</h3>
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             <div>
+              <Label>Sumber Barang</Label>
+              <div className="mt-2 flex gap-2">
+                <Button
+                  type="button"
+                  variant={isKonsinyasi ? "outline" : "default"}
+                  className="flex-1"
+                  onClick={() => switchMode(false)}
+                >
+                  Stok GMI
+                </Button>
+                <Button
+                  type="button"
+                  variant={isKonsinyasi ? "default" : "outline"}
+                  className="flex-1"
+                  onClick={() => switchMode(true)}
+                >
+                  Konsinyasi
+                </Button>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Sumber dipilih per item. 1 SPB boleh berisi item Stok GMI dan Konsinyasi sekaligus.
+              </p>
+            </div>
+
+            <div>
+              {isKonsinyasi && (
+                <>
+                  <Label>Vendor Konsinyasi</Label>
+                  <div className="mt-2">
+                    <VendorPicker
+                      value={vendor}
+                      onChange={(v) => {
+                        setVendor(v);
+                        setSelectedPartId("");
+                      }}
+                      stockCabangId={cabangId}
+                      disabled={!cabangId}
+                    />
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Item keluar dari stok titipan vendor ini dan nantinya direkonsil (BAST) sebagai dasar PO ke vendor.
+                  </p>
+                </>
+              )}
+            </div>
+
+            <div>
               <Label>Pilih Part Number</Label>
               <div className="mt-2" ref={partTriggerRef}>
                 <Popover open={partPickerOpen} onOpenChange={setPartPickerOpen}>
@@ -767,10 +795,11 @@ export default function SpbCreatePage() {
                 <TableRow>
                   <TableHead className="w-32">Part Number</TableHead>
                   <TableHead>Part Name</TableHead>
+                  <TableHead className="w-48">Sumber</TableHead>
                   <TableHead className="w-20">Satuan</TableHead>
                   <TableHead className="w-20">Qty SPB</TableHead>
                   <TableHead className="w-40">
-                    {isKonsinyasi ? "Stok Konsinyasi" : "Stock Saat Ini"} ({gudang || "-"})
+                    Stok Sumber ({gudang || "-"})
                   </TableHead>
                   <TableHead className="w-16">Aksi</TableHead>
                 </TableRow>
@@ -779,7 +808,7 @@ export default function SpbCreatePage() {
                 {items.length === 0 ? (
                   <TableRow>
                     <TableCell
-                      colSpan={6}
+                      colSpan={7}
                       className="text-center text-muted-foreground"
                     >
                       Belum ada item.
@@ -787,7 +816,7 @@ export default function SpbCreatePage() {
                   </TableRow>
                 ) : (
                   items.map((item) => (
-                    <TableRow key={item.part_id}>
+                    <TableRow key={itemKey(item)}>
                       <TableCell
                         className="truncate"
                         title={item.dtl_spb_part_number}
@@ -800,14 +829,30 @@ export default function SpbCreatePage() {
                       >
                         {item.dtl_spb_part_name}
                       </TableCell>
+                      <TableCell>
+                        {item.dtl_spb_is_consignment ? (
+                          <span
+                            className="inline-block max-w-full truncate rounded border border-violet-300 bg-violet-50 px-1.5 py-0.5 text-[11px] font-medium text-violet-700 dark:border-violet-800 dark:bg-violet-900/30 dark:text-violet-300"
+                            title={`Konsinyasi · ${item.vendor_name ?? ""}`}
+                          >
+                            Konsinyasi · {item.vendor_name}
+                          </span>
+                        ) : (
+                          <span className="inline-block rounded border border-border bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                            Stok GMI
+                          </span>
+                        )}
+                      </TableCell>
                       <TableCell>{item.dtl_spb_part_satuan}</TableCell>
                       <TableCell>{item.dtl_spb_qty}</TableCell>
-                      <TableCell>{stockMap[item.part_id] ?? 0}</TableCell>
+                      <TableCell>
+                        {stockOf(item.part_id, item.dtl_spb_is_consignment, item.dtl_spb_vendor_id)}
+                      </TableCell>
                       <TableCell>
                         <Button
                           size="icon"
                           variant="ghost"
-                          onClick={() => removeItem(item.part_id)}
+                          onClick={() => removeItem(itemKey(item))}
                         >
                           <Trash2 className="h-4 w-4 text-destructive" />
                         </Button>

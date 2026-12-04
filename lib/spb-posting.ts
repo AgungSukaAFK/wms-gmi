@@ -11,19 +11,22 @@ function rel(row: any, key: string) {
   return Array.isArray(v) ? v[0] : v;
 }
 
-// SPB konsinyasi (spb_is_consignment) mengeluarkan barang titipan vendor:
+// Sumber barang ditentukan PER ITEM SPB (spb_details.dtl_spb_is_consignment):
+// item konsinyasi mengeluarkan barang titipan vendor dtl_spb_vendor_id --
 // stoknya vendor_consignment_stock + kartu stok vendor_consignment_movements,
 // bukan stock + stock_movements. Kolom kedua tabel kartu stok sama (plus
-// vendor_id), jadi alur posting di bawah cukup memilih "ledger"-nya.
+// vendor_id), jadi alur posting di bawah cukup memilih "ledger"-nya per item.
+// 1 SPB boleh campur item Stok GMI & Konsinyasi (bahkan beda vendor).
 type SpbLedger = { vendorId: number | null };
 
-async function fetchSpbLedger(supabase: any, spbId: number): Promise<SpbLedger> {
-  const { data } = await supabase
-    .from("spb")
-    .select("spb_is_consignment, spb_vendor_id")
-    .eq("id", spbId)
-    .maybeSingle();
-  return { vendorId: data?.spb_is_consignment ? data.spb_vendor_id : null };
+/** Ledger sebuah baris spb_details. */
+function detailLedger(row: any): SpbLedger {
+  return { vendorId: row?.dtl_spb_is_consignment && row?.dtl_spb_vendor_id ? Number(row.dtl_spb_vendor_id) : null };
+}
+
+/** Kunci unik ledger + part, dipakai untuk menjumlah & cek idempotensi. */
+function ledgerKey(vendorId: number | null | undefined, partId: number) {
+  return `${vendorId ?? 0}:${partId}`;
 }
 
 function ledgerMovesTable(ledger: SpbLedger) {
@@ -52,9 +55,45 @@ function ledgerChange(
     : changeStockQty(supabase, { partId, cabangId }, delta, opts);
 }
 
-function ledgerMovesQuery(supabase: any, ledger: SpbLedger, columns: string) {
-  const q = supabase.from(ledgerMovesTable(ledger)).select(columns);
-  return ledger.vendorId ? q.eq("vendor_id", ledger.vendorId) : q;
+/**
+ * Movement SPB dari KEDUA kartu stok (stok GMI + konsinyasi) untuk satu
+ * reference_id. Tiap baris diberi `key` = ledgerKey(vendor, part).
+ */
+async function fetchSpbMoves(
+  supabase: any,
+  referenceId: string,
+  types: string[],
+  cabangId?: number,
+): Promise<{ key: string; part_id: number; vendor_id: number | null; qty_change: number }[]> {
+  let regQ = supabase
+    .from("stock_movements")
+    .select("part_id, qty_change")
+    .eq("reference_id", referenceId)
+    .in("type", types);
+  let vcQ = supabase
+    .from("vendor_consignment_movements")
+    .select("part_id, vendor_id, qty_change")
+    .eq("reference_id", referenceId)
+    .in("type", types);
+  if (cabangId) {
+    regQ = regQ.eq("cabang_id", cabangId);
+    vcQ = vcQ.eq("cabang_id", cabangId);
+  }
+  const [{ data: reg }, { data: vc }] = await Promise.all([regQ, vcQ]);
+  return [
+    ...(reg || []).map((m: any) => ({
+      key: ledgerKey(null, m.part_id),
+      part_id: m.part_id,
+      vendor_id: null,
+      qty_change: Number(m.qty_change) || 0,
+    })),
+    ...(vc || []).map((m: any) => ({
+      key: ledgerKey(m.vendor_id, m.part_id),
+      part_id: m.part_id,
+      vendor_id: m.vendor_id,
+      qty_change: Number(m.qty_change) || 0,
+    })),
+  ];
 }
 
 /**
@@ -140,8 +179,10 @@ export async function resolveSpbIdFromInvoice(supabase: any, spbInvoiceId: numbe
 }
 
 /**
- * Stock out SPB: kurangi stok cabang SPB per part (baris dengan part sama
- * dijumlah). Idempotent per part lewat stock_movements SPB_OUT.
+ * Stock out SPB: kurangi stok cabang SPB per (sumber, part) -- baris dengan
+ * sumber & part sama dijumlah. Item Stok GMI memotong stock, item konsinyasi
+ * memotong vendor_consignment_stock vendornya. Idempotent per (sumber, part)
+ * lewat movement SPB_OUT di kartu stok masing-masing.
  */
 export async function postSpbStockOut(supabase: any, spbId: number, actorId: string) {
   const { data: spbHeader, error: spbErr } = await supabase
@@ -153,48 +194,49 @@ export async function postSpbStockOut(supabase: any, spbId: number, actorId: str
 
   const { data: detailRows, error: detailErr } = await supabase
     .from("spb_details")
-    .select("part_id, dtl_spb_part_number, dtl_spb_qty")
+    .select("part_id, dtl_spb_part_number, dtl_spb_qty, dtl_spb_is_consignment, dtl_spb_vendor_id")
     .eq("spb_id", spbId);
   if (detailErr) return { error: detailErr.message };
   if (!detailRows?.length) return { error: "Detail SPB tidak ditemukan." };
 
-  const byPart = new Map<number, { qty: number; pn: string }>();
+  const byKey = new Map<string, { ledger: SpbLedger; partId: number; qty: number; pn: string }>();
   for (const row of detailRows) {
     if (!row.part_id || !row.dtl_spb_qty || row.dtl_spb_qty <= 0) {
       return { error: "Qty item SPB tidak valid." };
     }
-    const cur = byPart.get(row.part_id) || { qty: 0, pn: row.dtl_spb_part_number };
+    const ledger = detailLedger(row);
+    const key = ledgerKey(ledger.vendorId, row.part_id);
+    const cur = byKey.get(key) || { ledger, partId: row.part_id, qty: 0, pn: row.dtl_spb_part_number };
     cur.qty += Number(row.dtl_spb_qty);
-    byPart.set(row.part_id, cur);
+    byKey.set(key, cur);
   }
 
-  const ledger = await fetchSpbLedger(supabase, spbId);
-  const { data: posted } = await ledgerMovesQuery(supabase, ledger, "part_id")
-    .eq("type", "SPB_OUT")
-    .eq("reference_id", spbHeader.spb_no);
-  const postedParts = new Set((posted || []).map((r: any) => r.part_id));
+  const posted = await fetchSpbMoves(supabase, spbHeader.spb_no, ["SPB_OUT"]);
+  const postedKeys = new Set(posted.map((m) => m.key));
 
-  const applied: { partId: number; qty: number }[] = [];
-  for (const [partId, { qty, pn }] of byPart) {
-    if (postedParts.has(partId)) continue;
+  const applied: { ledger: SpbLedger; partId: number; qty: number }[] = [];
+  for (const [key, { ledger, partId, qty, pn }] of byKey) {
+    if (postedKeys.has(key)) continue;
     const res = await ledgerChange(supabase, ledger, partId, spbHeader.cabang_id, -qty, { label: pn });
     if (!res.ok) {
       for (const a of applied) {
-        await ledgerChange(supabase, ledger, a.partId, spbHeader.cabang_id, a.qty, {
+        await ledgerChange(supabase, a.ledger, a.partId, spbHeader.cabang_id, a.qty, {
           allowNegative: true,
         });
-        await supabase
-          .from(ledgerMovesTable(ledger))
+        let del = supabase
+          .from(ledgerMovesTable(a.ledger))
           .delete()
           .eq("type", "SPB_OUT")
           .eq("reference_id", spbHeader.spb_no)
           .eq("part_id", a.partId);
+        if (a.ledger.vendorId) del = del.eq("vendor_id", a.ledger.vendorId);
+        await del;
       }
       return {
         error: `Stok ${ledger.vendorId ? "konsinyasi " : ""}part ${pn} tidak mencukupi. ${res.error}`,
       };
     }
-    applied.push({ partId, qty });
+    applied.push({ ledger, partId, qty });
     await supabase.from(ledgerMovesTable(ledger)).insert(
       ledgerMove(ledger, {
         part_id: partId,
@@ -224,30 +266,42 @@ export async function returnSpbOutstandingStock(
   await recomputeSpbReturnedQty(supabase, params.spbId);
   const { data: items } = await supabase
     .from("spb_details")
-    .select("part_id, dtl_spb_part_number, dtl_spb_qty, dtl_spb_qty_returned")
+    .select("part_id, dtl_spb_part_number, dtl_spb_qty, dtl_spb_qty_returned, dtl_spb_is_consignment, dtl_spb_vendor_id")
     .eq("spb_id", params.spbId);
-  const ledger = await fetchSpbLedger(supabase, params.spbId);
-  const { data: moves } = await ledgerMovesQuery(supabase, ledger, "part_id, qty_change")
-    .eq("reference_id", params.spbNo)
-    .eq("cabang_id", params.cabangId)
-    .in("type", ["SPB_OUT", "SPB_CANCEL", "SPB_ROLLBACK"]);
-  const cut = new Map<number, number>();
-  for (const m of moves || []) {
-    cut.set(m.part_id, (cut.get(m.part_id) || 0) - (Number(m.qty_change) || 0));
+  const moves = await fetchSpbMoves(
+    supabase,
+    params.spbNo,
+    ["SPB_OUT", "SPB_CANCEL", "SPB_ROLLBACK"],
+    params.cabangId,
+  );
+  const cut = new Map<string, number>();
+  for (const m of moves) {
+    cut.set(m.key, (cut.get(m.key) || 0) - m.qty_change);
   }
 
-  const byPart = new Map<number, { outstanding: number; returned: number; pn: string }>();
+  const byKey = new Map<
+    string,
+    { ledger: SpbLedger; partId: number; outstanding: number; returned: number; pn: string }
+  >();
   for (const item of items || []) {
     if (!item.part_id) continue;
-    const cur = byPart.get(item.part_id) || { outstanding: 0, returned: 0, pn: item.dtl_spb_part_number };
+    const ledger = detailLedger(item);
+    const key = ledgerKey(ledger.vendorId, item.part_id);
+    const cur = byKey.get(key) || {
+      ledger,
+      partId: item.part_id,
+      outstanding: 0,
+      returned: 0,
+      pn: item.dtl_spb_part_number,
+    };
     const returned = Number(item.dtl_spb_qty_returned) || 0;
     cur.outstanding += Math.max(0, (Number(item.dtl_spb_qty) || 0) - returned);
     cur.returned += returned;
-    byPart.set(item.part_id, cur);
+    byKey.set(key, cur);
   }
 
-  for (const [partId, { outstanding, returned, pn }] of byPart) {
-    const qty = Math.min(outstanding, Math.max(0, (cut.get(partId) || 0) - returned));
+  for (const [key, { ledger, partId, outstanding, returned, pn }] of byKey) {
+    const qty = Math.min(outstanding, Math.max(0, (cut.get(key) || 0) - returned));
     if (qty <= 0) continue;
     await ledgerChange(supabase, ledger, partId, params.cabangId, qty, {
       allowNegative: true,
@@ -306,7 +360,7 @@ export async function postReturnSpb(supabase: any, returnId: number, actorId: st
   const dtlIds = Array.from(new Set(detailRows.map((d) => d.spb_dtl_id)));
   const { data: spbDetails } = await supabase
     .from("spb_details")
-    .select("id, part_id, dtl_spb_part_number, dtl_spb_qty")
+    .select("id, part_id, dtl_spb_part_number, dtl_spb_qty, dtl_spb_is_consignment, dtl_spb_vendor_id")
     .in("id", dtlIds)
     .eq("spb_id", header.spb_id);
   const spbDetailById = new Map((spbDetails || []).map((d: any) => [d.id, d]));
@@ -339,21 +393,23 @@ export async function postReturnSpb(supabase: any, returnId: number, actorId: st
     return { error: `Item SPB ini sudah masuk Rekonsil Konsinyasi ${rekonsilKode}, tidak bisa diretur.` };
   }
 
-  // Stok kembali per part (part diambil dari detail SPB, bukan payload).
-  const byPart = new Map<number, number>();
+  // Stok kembali per (sumber, part) -- part & sumber diambil dari detail
+  // SPB, bukan payload: item konsinyasi balik ke stok titipan vendornya.
+  const byKey = new Map<string, { ledger: SpbLedger; partId: number; qty: number }>();
   for (const r of detailRows) {
     const d: any = spbDetailById.get(r.spb_dtl_id);
     const qty = Number(r.dtl_rtn_qty_return) || 0;
     if (!d?.part_id || qty <= 0) continue;
-    byPart.set(d.part_id, (byPart.get(d.part_id) || 0) + qty);
+    const ledger = detailLedger(d);
+    const key = ledgerKey(ledger.vendorId, d.part_id);
+    const cur = byKey.get(key) || { ledger, partId: d.part_id, qty: 0 };
+    cur.qty += qty;
+    byKey.set(key, cur);
   }
-  const ledger = await fetchSpbLedger(supabase, header.spb_id);
-  const { data: posted } = await ledgerMovesQuery(supabase, ledger, "part_id")
-    .eq("type", "SPB_RETURN")
-    .eq("reference_id", header.rtn_kode);
-  const postedParts = new Set((posted || []).map((r: any) => r.part_id));
-  for (const [partId, qty] of byPart) {
-    if (postedParts.has(partId)) continue;
+  const posted = await fetchSpbMoves(supabase, header.rtn_kode, ["SPB_RETURN"]);
+  const postedKeys = new Set(posted.map((m) => m.key));
+  for (const [key, { ledger, partId, qty }] of byKey) {
+    if (postedKeys.has(key)) continue;
     await ledgerChange(supabase, ledger, partId, spbHeader.cabang_id, qty, { label: String(partId) });
     await supabase.from(ledgerMovesTable(ledger)).insert(
       ledgerMove(ledger, {
