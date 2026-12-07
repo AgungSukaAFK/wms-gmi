@@ -64,6 +64,8 @@ type EditItem = {
   satuan: string;
   qty: number;
   qty_gr: number;
+  /** Retur menunggu kirim ulang (terkunci, ikut jadi qty minimal). */
+  qty_retur: number;
   qty_po: number;
   rejected: boolean;
 };
@@ -110,6 +112,7 @@ export default function EditConsignmentPrPage() {
         satuan: i.satuan,
         qty: Number(i.qty) || 0,
         qty_gr: Number(i.qty_gr) || 0,
+        qty_retur: Number(i.qty_retur) || 0,
         qty_po: Number(i.qty_po) || 0,
         rejected: !!i.rejected,
       })),
@@ -173,8 +176,8 @@ export default function EditConsignmentPrPage() {
   // Gudang & vendor terkunci begitu PR sudah punya GR / PO (stok konsinyasi
   // sudah tercatat per vendor+gudang).
   const locked = !!pr && (pr.gr_count > 0 || pr.has_po);
-  const minQty = (i: EditItem) => Math.max(1, i.qty_gr, i.qty_po);
-  const isUsed = (i: EditItem) => i.qty_gr > 0 || i.qty_po > 0;
+  const minQty = (i: EditItem) => Math.max(1, i.qty_gr + i.qty_retur, i.qty_po);
+  const isUsed = (i: EditItem) => i.qty_gr > 0 || i.qty_retur > 0 || i.qty_po > 0;
 
   const addItem = (b: any) => {
     if (items.some((i) => i.part_id === b.id)) return;
@@ -188,6 +191,7 @@ export default function EditConsignmentPrPage() {
         satuan: b.part_satuan,
         qty: 1,
         qty_gr: 0,
+        qty_retur: 0,
         qty_po: 0,
         rejected: false,
       },

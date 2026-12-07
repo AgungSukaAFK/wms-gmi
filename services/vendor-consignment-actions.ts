@@ -6,13 +6,18 @@ import { notifyApprovers } from "@/services/notification-actions";
 import { computeMrItemsOutstandingForTransfer } from "@/lib/mr-fulfillment";
 import { fetchPrItemConvertedQty, isPrItemRejected } from "@/lib/pr-po-coverage";
 import {
+  ALASAN_TIDAK_SESUAI,
   allocateFifoPrItems,
   applyConsignmentChanges,
   changeConsignmentStock,
+  computeReturState,
   fetchConsignmentNet,
   fetchConsignmentStockMap,
-  fetchPrItemGrQty,
+  fetchPrItemGrSummary,
   fetchRekonsilQtyByPart,
+  fetchReturLinks,
+  needsPhysicalReturn,
+  syncReturStatus,
 } from "@/lib/vendor-consignment";
 import {
   CONSIGNMENT_MANAGER_ROLES,
@@ -68,8 +73,42 @@ function isPositiveInt(n: unknown) {
 function revalidateConsignment() {
   revalidatePath("/vendor-consignment/pr");
   revalidatePath("/vendor-consignment/gr");
+  revalidatePath("/vendor-consignment/retur");
   revalidatePath("/vendor-consignment/stock");
   revalidatePath("/vendor-consignment/rekonsil");
+}
+
+/** Catat edit/aksi dokumen konsinyasi vendor (gagal log tidak menggagalkan aksi). */
+async function writeLog(
+  supabase: any,
+  user: { id: string; email?: string | null },
+  log: { doc_type: "gr" | "retur" | "rekonsil" | "stock"; doc_id: number; doc_kode?: string | null; action: string; summary: string; changes?: any },
+) {
+  try {
+    const { data: me } = await supabase.from("profiles").select("nama").eq("id", user.id).maybeSingle();
+    await supabase.from("vendor_consignment_logs").insert({
+      ...log,
+      doc_kode: log.doc_kode ?? null,
+      changes: log.changes ?? null,
+      user_id: user.id,
+      user_nama: me?.nama || user.email || null,
+    });
+  } catch (e) {
+    console.error("vendor_consignment_logs", e);
+  }
+}
+
+export async function getConsignmentLogs(docType: "gr" | "retur" | "rekonsil" | "stock", docId: number) {
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("vendor_consignment_logs")
+    .select("id, action, user_nama, summary, changes, created_at")
+    .eq("doc_type", docType)
+    .eq("doc_id", docId)
+    .order("created_at", { ascending: false })
+    .limit(100);
+  if (error) return { data: [], error: error.message };
+  return { data: data || [], error: null as string | null };
 }
 
 // ============================================================
@@ -170,24 +209,44 @@ export async function createConsignmentPr(data: {
 }
 
 /**
- * Progres item PR Konsinyasi: sudah diterima lewat GR (qty_terima) dan sudah
- * ter-PO (PO Rekonsil). Dipakai list PR Konsinyasi & form GR.
+ * Progres item PR Konsinyasi: sudah diterima lewat GR (qty_terima), retur
+ * yang masih menunggu kirim ulang (dikunci dari sisa), dan sudah ter-PO
+ * (PO Rekonsil). Dipakai list PR Konsinyasi & form GR.
  */
 async function buildPrItemProgress(supabase: any, prItems: any[]) {
   const ids = prItems.map((i) => i.id);
-  const [grMap, poMap] = await Promise.all([
-    fetchPrItemGrQty(supabase, ids),
+  const [{ summary, items: grItems, links }, poMap] = await Promise.all([
+    fetchPrItemGrSummary(supabase, ids),
     fetchPrItemConvertedQty(supabase, ids),
   ]);
+  // Retur yang masih menunggu kirim ulang, per item PR (untuk GR kirim ulang).
+  const openRetur = new Map<number, any[]>();
+  for (const g of grItems) {
+    const st = computeReturState(g, links);
+    if (st.qty_outstanding <= 0) continue;
+    const gr = Array.isArray(g.vendor_consignment_gr) ? g.vendor_consignment_gr[0] : g.vendor_consignment_gr;
+    const list = openRetur.get(g.pr_item_id) || [];
+    list.push({
+      gr_item_id: g.id,
+      gr_kode: gr?.gr_kode ?? null,
+      gr_tanggal: gr?.gr_tanggal ?? null,
+      alasan: g.alasan_tidak_sesuai,
+      catatan: g.catatan_komplain,
+      qty_outstanding: st.qty_outstanding,
+    });
+    openRetur.set(g.pr_item_id, list);
+  }
   return prItems.map((i) => {
     const qty = Number(i.qty) || 0;
-    const qtyGr = grMap.get(i.id) || 0;
+    const s = summary.get(i.id) || { qty_gr: 0, qty_retur: 0 };
     return {
       ...i,
       rejected: isPrItemRejected(i),
-      qty_gr: qtyGr,
+      qty_gr: s.qty_gr,
+      qty_retur: s.qty_retur,
       qty_po: poMap.get(i.id) || 0,
-      sisa_gr: isPrItemRejected(i) ? 0 : Math.max(0, qty - qtyGr),
+      sisa_gr: isPrItemRejected(i) ? 0 : Math.max(0, qty - s.qty_gr - s.qty_retur),
+      open_retur: openRetur.get(i.id) || [],
     };
   });
 }
@@ -382,10 +441,10 @@ export async function updateConsignmentPr(prId: number, data: ConsignmentPrEditI
     if (!old) return { error: "Ada item yang bukan bagian dari PR ini." };
     if (old.part_id !== i.part_id) return { error: `${old.part_number}: part item lama tidak bisa diganti.` };
     keptIds.add(old.id);
-    const minQty = Math.max(old.qty_gr, old.qty_po);
+    const minQty = Math.max(old.qty_gr + old.qty_retur, old.qty_po);
     if (Number(i.qty) < minQty)
       return {
-        error: `${old.part_number}: qty minimal ${minQty} (sudah diterima ${old.qty_gr}, ter-PO ${old.qty_po}).`,
+        error: `${old.part_number}: qty minimal ${minQty} (sudah diterima ${old.qty_gr}, menunggu kirim ulang ${old.qty_retur}, ter-PO ${old.qty_po}).`,
       };
     if (Number(i.qty) !== Number(old.qty)) updates.push({ id: old.id, qty: Number(i.qty) });
   }
@@ -503,7 +562,7 @@ export async function updateConsignmentPr(prId: number, data: ConsignmentPrEditI
   return { success: true };
 }
 
-/** PR Konsinyasi approved yang masih punya sisa belum diterima (untuk GR). */
+/** PR Konsinyasi approved yang masih punya sisa belum diterima / retur menunggu kirim ulang (untuk GR). */
 export async function getConsignmentPrOptionsForGr() {
   const { data, error } = await getConsignmentPrList();
   if (error) return { data: [], error };
@@ -511,7 +570,7 @@ export async function getConsignmentPrOptionsForGr() {
     data: data.filter(
       (pr: any) =>
         ["approved", "completed"].includes(pr.pr_status) &&
-        (pr.pr_items || []).some((i: any) => i.sisa_gr > 0),
+        (pr.pr_items || []).some((i: any) => i.sisa_gr > 0 || i.open_retur.length > 0),
     ),
     error: null as string | null,
   };
@@ -519,15 +578,77 @@ export async function getConsignmentPrOptionsForGr() {
 
 // ============================================================
 // GR KONSINYASI
+//
+// Per item: qty_kirim (sesuai surat jalan) = qty_terima (sesuai, masuk stok
+// konsinyasi) + qty tidak sesuai (retur). Qty retur dilacak sampai tuntas
+// (lib/vendor-consignment.ts -> computeReturState):
+//   - Surat Retur  : serah fisik barang tidak sesuai ke supplier;
+//   - Kirim ulang  : GR baru yang item-nya menunjuk item retur asal
+//                    (retur_of_item_id); selama menunggu, qty retur DIKUNCI
+//                    dari sisa PR sehingga hanya bisa diterima lewat sini;
+//   - Ditutup      : vendor tidak kirim ulang, qty kembali jadi sisa PR.
 // ============================================================
 
 export type ConsignmentGrItemInput = {
   pr_item_id: number;
+  /** Diisi kalau baris ini kiriman ulang untuk item retur GR sebelumnya. */
+  retur_of_item_id?: number | null;
   qty_kirim: number;
   qty_terima: number;
   status: "sesuai" | "komplain";
+  alasan_tidak_sesuai?: string | null;
   catatan_komplain?: string;
 };
+
+/** Validasi + normalisasi satu baris GR (dipakai buat & edit). */
+type GrItemLike = {
+  qty_kirim: number;
+  qty_terima: number;
+  status?: string;
+  alasan_tidak_sesuai?: string | null;
+  catatan_komplain?: string | null;
+};
+function normalizeGrItem(i: GrItemLike, label: string): string | null {
+  if (!isPositiveInt(i.qty_kirim) || !Number.isInteger(Number(i.qty_terima)) || Number(i.qty_terima) < 0)
+    return `${label}: qty kirim harus bilangan bulat > 0 dan qty sesuai bilangan bulat >= 0.`;
+  if (Number(i.qty_terima) > Number(i.qty_kirim)) return `${label}: qty sesuai tidak boleh melebihi qty kirim.`;
+  const tidakSesuai = Number(i.qty_kirim) - Number(i.qty_terima);
+  if (tidakSesuai > 0) {
+    i.status = "komplain";
+    if (!i.alasan_tidak_sesuai || !(ALASAN_TIDAK_SESUAI as readonly string[]).includes(i.alasan_tidak_sesuai))
+      return `${label}: pilih alasan barang tidak sesuai (rusak / salah part / kurang / lainnya).`;
+  } else {
+    i.alasan_tidak_sesuai = null;
+  }
+  if (i.status === "komplain" && !i.catatan_komplain?.trim())
+    return `${label}: catatan wajib diisi untuk barang yang tidak sesuai.`;
+  if (i.status !== "komplain") i.status = "sesuai";
+  return null;
+}
+
+/** qty_gr + qty_retur per item PR tidak boleh melebihi qty PR. */
+function checkPrCapacity(
+  prItemById: Map<number, any>,
+  summary: Map<number, { qty_gr: number; qty_retur: number }>,
+): string | null {
+  for (const [id, pri] of prItemById) {
+    const s = summary.get(id);
+    if (!s) continue;
+    if (s.qty_gr + s.qty_retur > Number(pri.qty))
+      return `${pri.part_number}: diterima ${s.qty_gr} + menunggu kirim ulang ${s.qty_retur} melebihi qty PR ${pri.qty}.`;
+  }
+  return null;
+}
+
+/** Sisa retur mentah (boleh negatif = kirim ulang melebihi retur). */
+function rawReturLeft(item: any, children: { qty_kirim: number }[]) {
+  return (
+    (Number(item.qty_kirim) || 0) -
+    (Number(item.qty_terima) || 0) -
+    (Number(item.qty_ditutup) || 0) -
+    children.reduce((a, c) => a + c.qty_kirim, 0)
+  );
+}
 
 export async function createConsignmentGr(data: {
   gr_tanggal: string;
@@ -543,16 +664,9 @@ export async function createConsignmentGr(data: {
   if (!noSj) return { error: "No. surat jalan supplier wajib diisi." };
   const items = (data.items || []).filter((i) => Number(i.qty_kirim) > 0);
   if (items.length === 0) return { error: "Isi qty kirim minimal satu item." };
-
   for (const i of items) {
-    if (!isPositiveInt(i.qty_kirim) || !Number.isInteger(Number(i.qty_terima)) || Number(i.qty_terima) < 0)
-      return { error: "Qty kirim harus bilangan bulat > 0 dan qty diterima bilangan bulat >= 0." };
-    if (Number(i.qty_terima) > Number(i.qty_kirim))
-      return { error: "Qty diterima tidak boleh melebihi qty kirim." };
-    // Barang kurang/rusak/tidak sesuai = komplain, wajib ada catatannya.
-    if (Number(i.qty_terima) < Number(i.qty_kirim)) i.status = "komplain";
-    if (i.status === "komplain" && !i.catatan_komplain?.trim())
-      return { error: "Catatan komplain wajib diisi untuk item yang tidak sesuai." };
+    const err = normalizeGrItem(i, "Item");
+    if (err) return { error: err };
   }
 
   const { data: pr } = await supabase
@@ -564,7 +678,7 @@ export async function createConsignmentGr(data: {
   if (!["approved", "completed"].includes(pr.pr_status))
     return { error: `PR ${pr.pr_kode} belum approved (status: ${pr.pr_status}).` };
 
-  const prItemIds = items.map((i) => i.pr_item_id);
+  const prItemIds = Array.from(new Set(items.map((i) => i.pr_item_id)));
   const { data: prItemRows } = await supabase
     .from("pr_items")
     .select("id, pr_id, part_id, part_number, part_name, satuan, qty, status")
@@ -576,26 +690,35 @@ export async function createConsignmentGr(data: {
     if (isPrItemRejected(pri)) return { error: `${pri.part_number}: item ditolak approver PR.` };
   }
 
-  // Sisa yang belum diterima (race-safe: diambil ulang dari DB).
-  const checkRemaining = async () => {
-    const received = await fetchPrItemGrQty(supabase, prItemIds);
-    for (const i of items) {
-      const pri: any = prItemById.get(i.pr_item_id);
-      const sisa = Number(pri.qty) - (received.get(i.pr_item_id) || 0);
-      if (sisa < 0) return `${pri.part_number}: qty diterima melebihi qty PR (bentrok dengan GR lain). Coba lagi.`;
+  // Cek sisa PR (baris biasa) & sisa retur (baris kirim ulang).
+  const before = await fetchPrItemGrSummary(supabase, prItemIds);
+  const grItemById = new Map(before.items.map((g: any) => [g.id, g]));
+  const normalByPr = new Map<number, number>();
+  const ulangByParent = new Map<number, number>();
+  for (const i of items) {
+    if (i.retur_of_item_id) {
+      const parent: any = grItemById.get(i.retur_of_item_id);
+      if (!parent || parent.pr_item_id !== i.pr_item_id)
+        return { error: "Item retur yang dikirim ulang tidak cocok dengan item PR." };
+      ulangByParent.set(parent.id, (ulangByParent.get(parent.id) || 0) + Number(i.qty_kirim));
+    } else {
+      normalByPr.set(i.pr_item_id, (normalByPr.get(i.pr_item_id) || 0) + Number(i.qty_kirim));
     }
-    return null;
-  };
-  {
-    const received = await fetchPrItemGrQty(supabase, prItemIds);
-    const thisGr = new Map<number, number>();
-    for (const i of items) thisGr.set(i.pr_item_id, (thisGr.get(i.pr_item_id) || 0) + Number(i.qty_terima));
-    for (const [prItemId, qty] of thisGr) {
-      const pri: any = prItemById.get(prItemId);
-      const sisa = Number(pri.qty) - (received.get(prItemId) || 0);
-      if (qty > sisa)
-        return { error: `${pri.part_number}: sisa PR yang belum diterima ${Math.max(0, sisa)}, diterima ${qty}.` };
-    }
+  }
+  for (const [prItemId, qty] of normalByPr) {
+    const pri: any = prItemById.get(prItemId);
+    const s = before.summary.get(prItemId) || { qty_gr: 0, qty_retur: 0 };
+    const sisa = Number(pri.qty) - s.qty_gr - s.qty_retur;
+    if (qty > sisa)
+      return {
+        error: `${pri.part_number}: sisa PR ${Math.max(0, sisa)}${s.qty_retur ? ` (${s.qty_retur} menunggu kirim ulang retur, terima lewat baris kirim ulang)` : ""}, dikirim ${qty}.`,
+      };
+  }
+  for (const [parentId, qty] of ulangByParent) {
+    const parent: any = grItemById.get(parentId);
+    const st = computeReturState(parent, before.links);
+    if (qty > st.qty_outstanding)
+      return { error: `${parent.part_number}: sisa retur menunggu kirim ulang ${st.qty_outstanding}, dikirim ${qty}.` };
   }
 
   const { data: kode, error: kodeError } = await supabase.rpc("generate_vendor_consignment_gr_kode");
@@ -626,9 +749,11 @@ export async function createConsignmentGr(data: {
   const { error: itemsError } = await supabase.from("vendor_consignment_gr_items").insert(
     items.map((i) => {
       const pri: any = prItemById.get(i.pr_item_id);
+      const komplain = i.status === "komplain";
       return {
         gr_id: gr.id,
         pr_item_id: pri.id,
+        retur_of_item_id: i.retur_of_item_id || null,
         part_id: pri.part_id,
         part_number: pri.part_number,
         part_name: pri.part_name,
@@ -636,8 +761,9 @@ export async function createConsignmentGr(data: {
         qty_kirim: Number(i.qty_kirim),
         qty_terima: Number(i.qty_terima),
         status: i.status,
-        catatan_komplain: i.status === "komplain" ? i.catatan_komplain?.trim() || null : null,
-        resolution_status: i.status === "komplain" ? "open" : null,
+        alasan_tidak_sesuai: i.alasan_tidak_sesuai || null,
+        catatan_komplain: komplain ? i.catatan_komplain?.trim() || null : null,
+        resolution_status: komplain ? "open" : null,
       };
     }),
   );
@@ -648,7 +774,18 @@ export async function createConsignmentGr(data: {
 
   // Verifikasi ulang setelah insert: GR lain yang dibuat bersamaan bisa
   // lolos cek sisa yang sama.
-  const raceError = await checkRemaining();
+  const after = await fetchPrItemGrSummary(supabase, prItemIds);
+  let raceError = checkPrCapacity(prItemById, after.summary);
+  if (!raceError) {
+    const afterById = new Map(after.items.map((g: any) => [g.id, g]));
+    for (const parentId of ulangByParent.keys()) {
+      const parent: any = afterById.get(parentId);
+      if (parent && rawReturLeft(parent, after.links.childrenByParent.get(parentId) || []) < 0) {
+        raceError = `${parent.part_number}: kirim ulang melebihi sisa retur (bentrok dengan GR lain). Coba lagi.`;
+        break;
+      }
+    }
+  }
   if (raceError) {
     await removeGr();
     return { error: raceError };
@@ -666,7 +803,7 @@ export async function createConsignmentGr(data: {
           partId: pri.part_id,
           delta: Number(i.qty_terima),
           label: pri.part_number,
-          notes: `GR ${grKode} (PR ${pr.pr_kode}): ${pri.part_number} ${pri.part_name} diterima`,
+          notes: `GR ${grKode} (PR ${pr.pr_kode}): ${pri.part_number} ${pri.part_name} diterima${i.retur_of_item_id ? " (kirim ulang retur)" : ""}`,
         };
       }),
     { type: "GR", referenceId: grKode, actorId: user.id },
@@ -676,8 +813,35 @@ export async function createConsignmentGr(data: {
     return { error: posting.error };
   }
 
+  await syncReturStatus(supabase, Array.from(ulangByParent.keys()));
+
   revalidateConsignment();
   return { success: true, data: gr };
+}
+
+/**
+ * Lengkapi item GR dengan status retur (tidak sesuai, diserahkan, kirim
+ * ulang, ditutup, sisa) + asal retur untuk item kirim ulang.
+ */
+async function enrichGrItems(supabase: any, items: any[]) {
+  const returIds = items.filter((i) => Number(i.qty_kirim) > Number(i.qty_terima)).map((i) => i.id);
+  const links = await fetchReturLinks(supabase, returIds);
+  const parentIds = Array.from(new Set(items.map((i) => i.retur_of_item_id).filter(Boolean)));
+  const parentKode = new Map<number, string>();
+  if (parentIds.length) {
+    const { data } = await supabase
+      .from("vendor_consignment_gr_items")
+      .select("id, vendor_consignment_gr(gr_kode)")
+      .in("id", parentIds);
+    for (const p of data || []) parentKode.set(p.id, rel(p, "vendor_consignment_gr")?.gr_kode ?? "");
+  }
+  for (const i of items) {
+    i.retur = computeReturState(i, links);
+    i.kirim_ulang_list = links.childrenByParent.get(i.id) || [];
+    i.serah_list = links.serahByItem.get(i.id) || [];
+    i.retur_of_gr_kode = i.retur_of_item_id ? parentKode.get(i.retur_of_item_id) ?? null : null;
+  }
+  return items;
 }
 
 export async function getConsignmentGrList() {
@@ -691,14 +855,261 @@ export async function getConsignmentGrList() {
     .order("id", { ascending: false })
     .limit(1000);
   if (error) return { data: [], error: error.message };
-  return { data: data || [], error: null as string | null };
+  const rows = data || [];
+  try {
+    await enrichGrItems(
+      supabase,
+      rows.flatMap((gr: any) => gr.vendor_consignment_gr_items || []),
+    );
+  } catch (e: any) {
+    return { data: rows, error: e?.message || "Gagal memuat status retur." };
+  }
+  for (const gr of rows) {
+    (gr.vendor_consignment_gr_items || []).sort((a: any, b: any) => a.id - b.id);
+  }
+  return { data: rows, error: null as string | null };
 }
 
+/** Detail satu GR + batas edit per item (untuk halaman edit GR). */
+export async function getConsignmentGrDetail(grId: number) {
+  const supabase = await createClient();
+  const { data: gr, error } = await supabase
+    .from("vendor_consignment_gr")
+    .select("*, prs(pr_kode), vendors(vendor_name, vendor_no), cabang(nama_cabang), vendor_consignment_gr_items(*)")
+    .eq("id", grId)
+    .maybeSingle();
+  if (error) return { data: null, error: error.message };
+  if (!gr) return { data: null, error: "GR tidak ditemukan." };
+  const items: any[] = (gr.vendor_consignment_gr_items || []).sort((a: any, b: any) => a.id - b.id);
+  try {
+    await enrichGrItems(supabase, items);
+    const prItemIds = Array.from(new Set(items.map((i) => i.pr_item_id)));
+    const [{ data: prItems }, sum] = await Promise.all([
+      supabase.from("pr_items").select("id, qty").in("id", prItemIds),
+      fetchPrItemGrSummary(supabase, prItemIds),
+    ]);
+    const prQty = new Map((prItems || []).map((p: any) => [p.id, Number(p.qty) || 0]));
+    const sumById = new Map(sum.items.map((g: any) => [g.id, g]));
+    for (const i of items) {
+      const s = sum.summary.get(i.pr_item_id) || { qty_gr: 0, qty_retur: 0 };
+      // Qty tidak sesuai minimal = yang sudah dikirim ulang / ditutup /
+      // diserahkan fisik (tidak bisa dibatalkan lewat edit).
+      i.min_tidak_sesuai = Math.max(i.retur.qty_kirim_ulang + i.retur.qty_ditutup, i.retur.qty_diserahkan);
+      if (i.retur_of_item_id) {
+        const parent: any = sumById.get(i.retur_of_item_id);
+        const left = parent ? computeReturState(parent, sum.links).qty_outstanding : 0;
+        i.max_kirim = Number(i.qty_kirim) + left;
+      } else {
+        i.max_kirim = Number(i.qty_kirim) + Math.max(0, (prQty.get(i.pr_item_id) || 0) - s.qty_gr - s.qty_retur);
+      }
+      i.pr_qty = prQty.get(i.pr_item_id) || 0;
+    }
+  } catch (e: any) {
+    return { data: null, error: e?.message || "Gagal memuat detail GR." };
+  }
+  return { data: { ...gr, vendor_consignment_gr_items: items }, error: null as string | null };
+}
+
+export type ConsignmentGrEditInput = {
+  gr_tanggal: string;
+  no_surat_jalan: string;
+  catatan?: string | null;
+  alasan_edit: string;
+  items: {
+    id: number;
+    qty_kirim: number;
+    qty_terima: number;
+    alasan_tidak_sesuai?: string | null;
+    catatan_komplain?: string | null;
+  }[];
+};
+
+/**
+ * Edit GR Konsinyasi (moderator/admin/PPIC). Header (tanggal, surat jalan,
+ * catatan) + qty item. Perubahan qty sesuai langsung mengoreksi stok
+ * konsinyasi (kartu stok GR_EDIT); ditolak kalau stoknya sudah
+ * ditransfer/dipakai. Item tidak bisa ditambah/dihapus (pakai GR baru / hapus
+ * GR). Qty tidak sesuai tidak boleh turun di bawah yang sudah dikirim ulang /
+ * ditutup / diserahkan.
+ */
+export async function updateConsignmentGr(grId: number, data: ConsignmentGrEditInput) {
+  const { supabase, user } = await requireUser();
+  if (!user) return { error: "Session expired" };
+  const roles = await getRoleNames(supabase, user.id);
+  if (!isConsignmentManager(roles))
+    return { error: "Hanya moderator/admin/PPIC yang dapat mengedit GR Konsinyasi." };
+
+  const noSj = data.no_surat_jalan?.trim();
+  if (!noSj) return { error: "No. surat jalan supplier wajib diisi." };
+  if (!data.gr_tanggal) return { error: "Tanggal GR wajib diisi." };
+  const alasanEdit = data.alasan_edit?.trim();
+  if (!alasanEdit) return { error: "Alasan edit wajib diisi." };
+
+  const { data: current, error: curErr } = await getConsignmentGrDetail(grId);
+  if (curErr || !current) return { error: curErr || "GR tidak ditemukan." };
+  const oldItems: any[] = current.vendor_consignment_gr_items;
+  const oldById = new Map(oldItems.map((i) => [i.id, i]));
+
+  const input = data.items || [];
+  if (input.length !== oldItems.length || input.some((i) => !oldById.has(i.id)))
+    return { error: "Daftar item tidak cocok dengan GR. Muat ulang halaman." };
+
+  const nextItems: any[] = [];
+  for (const i of input) {
+    const old = oldById.get(i.id);
+    const next: any = {
+      id: old.id,
+      qty_kirim: Number(i.qty_kirim),
+      qty_terima: Number(i.qty_terima),
+      // Komplain catatan saja (qty sama) tetap komplain.
+      status: old.status,
+      alasan_tidak_sesuai: i.alasan_tidak_sesuai ?? null,
+      catatan_komplain: i.catatan_komplain ?? null,
+    };
+    if (next.qty_kirim === next.qty_terima && Number(old.qty_kirim) > Number(old.qty_terima)) next.status = "sesuai";
+    const err = normalizeGrItem(next, old.part_number);
+    if (err) return { error: err };
+    const tidak = next.qty_kirim - next.qty_terima;
+    if (tidak < old.min_tidak_sesuai)
+      return {
+        error: `${old.part_number}: qty tidak sesuai minimal ${old.min_tidak_sesuai} (sudah dikirim ulang ${old.retur.qty_kirim_ulang}, ditutup ${old.retur.qty_ditutup}, diserahkan ${old.retur.qty_diserahkan}).`,
+      };
+    nextItems.push({ old, next });
+  }
+
+  // Simulasi qty baru terhadap PR & retur asal (untuk item kirim ulang).
+  const prItemIds = Array.from(new Set(oldItems.map((i) => i.pr_item_id)));
+  const override = new Map(nextItems.map(({ next }) => [next.id, { qty_kirim: next.qty_kirim, qty_terima: next.qty_terima }]));
+  const { data: prItems } = await supabase
+    .from("pr_items")
+    .select("id, part_number, qty")
+    .in("id", prItemIds);
+  const prItemById = new Map((prItems || []).map((p: any) => [p.id, p]));
+  const sim = await fetchPrItemGrSummary(supabase, prItemIds, override);
+  const capErr = checkPrCapacity(prItemById, sim.summary);
+  if (capErr) return { error: capErr };
+  const simById = new Map(sim.items.map((g: any) => [g.id, g]));
+  for (const { old } of nextItems) {
+    if (!old.retur_of_item_id) continue;
+    const parent: any = simById.get(old.retur_of_item_id);
+    if (parent && rawReturLeft(parent, sim.links.childrenByParent.get(parent.id) || []) < 0)
+      return { error: `${old.part_number}: qty kirim ulang melebihi qty retur di GR ${old.retur_of_gr_kode ?? ""}.` };
+  }
+
+  // Koreksi stok konsinyasi sebesar selisih qty sesuai.
+  const stockChanges = nextItems
+    .map(({ old, next }) => ({
+      vendorId: current.vendor_id,
+      cabangId: current.cabang_id,
+      partId: old.part_id,
+      delta: next.qty_terima - Number(old.qty_terima),
+      label: old.part_number,
+      notes: `Edit GR ${current.gr_kode}: ${old.part_number} sesuai ${old.qty_terima} -> ${next.qty_terima}. ${alasanEdit}`,
+    }))
+    .filter((c) => c.delta !== 0);
+  const posting = await applyConsignmentChanges(supabase, stockChanges, {
+    type: "GR_EDIT",
+    referenceId: current.gr_kode,
+    actorId: user.id,
+  });
+  if (!posting.ok)
+    return { error: `Stok konsinyasi tidak cukup untuk dikurangi (barang sudah ditransfer/dipakai). ${posting.error}` };
+  const revertStock = async () => {
+    await applyConsignmentChanges(
+      supabase,
+      stockChanges.map((c) => ({ ...c, delta: -c.delta, notes: `Batal edit GR ${current.gr_kode}` })),
+      { type: "GR_EDIT", referenceId: current.gr_kode, actorId: user.id },
+    );
+  };
+
+  const { error: headErr } = await supabase
+    .from("vendor_consignment_gr")
+    .update({ gr_tanggal: data.gr_tanggal, no_surat_jalan: noSj, catatan: data.catatan?.trim() || null })
+    .eq("id", grId);
+  if (headErr) {
+    await revertStock();
+    return { error: headErr.message };
+  }
+  for (const { old, next } of nextItems) {
+    const komplain = next.status === "komplain";
+    const patch: any = {
+      qty_kirim: next.qty_kirim,
+      qty_terima: next.qty_terima,
+      status: next.status,
+      alasan_tidak_sesuai: next.alasan_tidak_sesuai || null,
+      catatan_komplain: komplain ? next.catatan_komplain?.trim() || null : null,
+    };
+    if (!komplain) {
+      patch.resolution_status = null;
+      patch.catatan_resolusi = null;
+      patch.qty_ditutup = 0;
+    } else if (!old.resolution_status) {
+      patch.resolution_status = "open";
+    }
+    const { error } = await supabase.from("vendor_consignment_gr_items").update(patch).eq("id", old.id);
+    if (error) {
+      await revertStock();
+      return { error: `Gagal menyimpan ${old.part_number}: ${error.message}` };
+    }
+  }
+
+  await syncReturStatus(supabase, [
+    ...oldItems.map((i) => i.id),
+    ...oldItems.map((i) => i.retur_of_item_id).filter(Boolean),
+  ]);
+
+  const changes: string[] = [];
+  if (data.gr_tanggal !== String(current.gr_tanggal).slice(0, 10)) changes.push("tanggal");
+  if (noSj !== current.no_surat_jalan) changes.push("surat jalan");
+  if ((data.catatan?.trim() || null) !== (current.catatan || null)) changes.push("catatan");
+  const itemChanged = nextItems.filter(
+    ({ old, next }) =>
+      Number(old.qty_kirim) !== next.qty_kirim ||
+      Number(old.qty_terima) !== next.qty_terima ||
+      (old.alasan_tidak_sesuai || null) !== (next.alasan_tidak_sesuai || null) ||
+      (old.catatan_komplain || null) !== (next.catatan_komplain?.trim() || null),
+  );
+  if (itemChanged.length) changes.push(`${itemChanged.length} item`);
+  await writeLog(supabase, user, {
+    doc_type: "gr",
+    doc_id: grId,
+    doc_kode: current.gr_kode,
+    action: "edit",
+    summary: `Edit GR: ${changes.join(", ") || "tanpa perubahan"}. Alasan: ${alasanEdit}`,
+    changes: {
+      header_before: {
+        gr_tanggal: current.gr_tanggal,
+        no_surat_jalan: current.no_surat_jalan,
+        catatan: current.catatan,
+      },
+      header_after: { gr_tanggal: data.gr_tanggal, no_surat_jalan: noSj, catatan: data.catatan?.trim() || null },
+      items: itemChanged.map(({ old, next }) => ({
+        part_number: old.part_number,
+        kirim: [Number(old.qty_kirim), next.qty_kirim],
+        sesuai: [Number(old.qty_terima), next.qty_terima],
+        alasan: [old.alasan_tidak_sesuai || null, next.alasan_tidak_sesuai || null],
+      })),
+    },
+  });
+
+  revalidateConsignment();
+  return { success: true };
+}
+
+/** Tutup komplain catatan saja (qty sesuai = qty kirim). */
 export async function resolveConsignmentGrComplaint(itemId: number, catatanResolusi: string) {
   const { supabase, user } = await requireUser();
   if (!user) return { error: "Session expired" };
   const catatan = catatanResolusi?.trim();
   if (!catatan) return { error: "Catatan penyelesaian wajib diisi." };
+
+  const { data: item } = await supabase
+    .from("vendor_consignment_gr_items")
+    .select("id, qty_kirim, qty_terima")
+    .eq("id", itemId)
+    .maybeSingle();
+  if (item && Number(item.qty_kirim) > Number(item.qty_terima))
+    return { error: "Item ini punya barang retur. Selesaikan lewat menu Retur Konsinyasi (kirim ulang / tutup retur)." };
 
   const { data, error } = await supabase
     .from("vendor_consignment_gr_items")
@@ -717,8 +1128,9 @@ export async function resolveConsignmentGrComplaint(itemId: number, catatanResol
 /**
  * Hapus GR (moderator/admin/PPIC): stok konsinyasi yang masuk lewat GR ini
  * dikurangi lagi. Ditolak kalau barangnya sudah ditransfer/dipakai (stok
- * konsinyasi di gudang itu tidak cukup) -- jaring pengaman salah input, bukan
- * jalur retur.
+ * konsinyasi di gudang itu tidak cukup), kalau returnya sudah dikirim ulang
+ * (hapus GR kirim ulangnya dulu) atau sudah diserahkan lewat Surat Retur --
+ * jaring pengaman salah input, bukan jalur retur.
  */
 export async function deleteConsignmentGr(grId: number) {
   const { supabase, user } = await requireUser();
@@ -729,12 +1141,28 @@ export async function deleteConsignmentGr(grId: number) {
 
   const { data: gr } = await supabase
     .from("vendor_consignment_gr")
-    .select("id, gr_kode")
+    .select("id, gr_kode, vendor_consignment_gr_items(id, retur_of_item_id)")
     .eq("id", grId)
     .maybeSingle();
   if (!gr) return { error: "GR tidak ditemukan." };
 
-  const net = await fetchConsignmentNet(supabase, ["GR", "GR_CANCEL"], gr.gr_kode);
+  const grItems: any[] = gr.vendor_consignment_gr_items || [];
+  const links = await fetchReturLinks(supabase, grItems.map((i) => i.id));
+  const ownIds = new Set(grItems.map((i) => i.id));
+  const ulang = Array.from(links.childrenByParent.values())
+    .flat()
+    .filter((c) => !ownIds.has(c.id));
+  if (ulang.length)
+    return {
+      error: `Retur GR ini sudah dikirim ulang lewat ${Array.from(new Set(ulang.map((c) => c.gr_kode))).join(", ")}. Hapus GR kirim ulang itu dulu.`,
+    };
+  const serah = Array.from(links.serahByItem.values()).flat();
+  if (serah.length)
+    return {
+      error: `Barang retur GR ini sudah diserahkan lewat ${Array.from(new Set(serah.map((s) => s.rt_kode))).join(", ")}. Hapus Surat Retur itu dulu.`,
+    };
+
+  const net = await fetchConsignmentNet(supabase, ["GR", "GR_EDIT", "GR_CANCEL"], gr.gr_kode);
   const reverse = Array.from(net.values())
     .filter((r) => r.qty !== 0)
     .map((r) => ({ ...r, delta: -r.qty, notes: `Pembatalan GR ${gr.gr_kode}` }));
@@ -760,6 +1188,242 @@ export async function deleteConsignmentGr(grId: number) {
     return { error: error.message };
   }
 
+  // GR kirim ulang dihapus -> retur asalnya kembali menunggu kirim ulang.
+  await syncReturStatus(
+    supabase,
+    grItems.map((i) => i.retur_of_item_id).filter(Boolean),
+  );
+
+  revalidateConsignment();
+  return { success: true };
+}
+
+// ============================================================
+// RETUR KONSINYASI (barang tidak sesuai saat GR)
+// ============================================================
+
+/** Semua item GR yang punya qty tidak sesuai, lengkap dengan status retur. */
+export async function getConsignmentReturList() {
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("vendor_consignment_gr_items")
+    .select(
+      "*, vendor_consignment_gr!inner(id, gr_kode, gr_tanggal, no_surat_jalan, pr_id, vendor_id, cabang_id, prs(pr_kode), vendors(vendor_name, vendor_no), cabang(nama_cabang))",
+    )
+    .eq("status", "komplain")
+    .order("id", { ascending: false })
+    .limit(3000);
+  if (error) return { data: [], error: error.message };
+  const rows = (data || []).filter((i: any) => Number(i.qty_kirim) > Number(i.qty_terima));
+  try {
+    await enrichGrItems(supabase, rows);
+  } catch (e: any) {
+    return { data: [], error: e?.message || "Gagal memuat status retur." };
+  }
+  return {
+    data: rows.map((i: any) => ({ ...i, gr: rel(i, "vendor_consignment_gr") })),
+    error: null as string | null,
+  };
+}
+
+/**
+ * Tutup retur tanpa kirim ulang (vendor tidak mengganti barang). Sisa qty
+ * yang menunggu kirim ulang dilepas -> kembali jadi sisa PR biasa.
+ * Purchasing/moderator/admin/PPIC.
+ */
+export async function closeConsignmentRetur(itemId: number, catatan: string) {
+  const { supabase, user } = await requireUser();
+  if (!user) return { error: "Session expired" };
+  const roles = await getRoleNames(supabase, user.id);
+  if (!roles.some((r) => [...CONSIGNMENT_MANAGER_ROLES, "purchasing"].includes(r)))
+    return { error: "Hanya purchasing/moderator/admin/PPIC yang dapat menutup retur tanpa kirim ulang." };
+  const note = catatan?.trim();
+  if (!note) return { error: "Catatan penutupan wajib diisi." };
+
+  const { data: item } = await supabase
+    .from("vendor_consignment_gr_items")
+    .select("id, gr_id, part_number, qty_kirim, qty_terima, qty_ditutup, alasan_tidak_sesuai, vendor_consignment_gr(gr_kode)")
+    .eq("id", itemId)
+    .maybeSingle();
+  if (!item) return { error: "Item retur tidak ditemukan." };
+  const links = await fetchReturLinks(supabase, [item.id]);
+  const st = computeReturState(item, links);
+  if (st.qty_outstanding <= 0) return { error: "Tidak ada qty yang menunggu kirim ulang." };
+
+  const { data, error } = await supabase
+    .from("vendor_consignment_gr_items")
+    .update({ qty_ditutup: st.qty_ditutup + st.qty_outstanding, catatan_resolusi: note })
+    .eq("id", item.id)
+    .eq("qty_ditutup", st.qty_ditutup)
+    .select("id");
+  if (error) return { error: error.message };
+  if (!data || data.length === 0) return { error: "Retur sedang diubah proses lain. Muat ulang lalu coba lagi." };
+
+  await syncReturStatus(supabase, [item.id]);
+  await writeLog(supabase, user, {
+    doc_type: "gr",
+    doc_id: item.gr_id,
+    doc_kode: rel(item, "vendor_consignment_gr")?.gr_kode,
+    action: "tutup_retur",
+    summary: `Retur ${item.part_number} ditutup tanpa kirim ulang (${st.qty_outstanding}). ${note}`,
+  });
+  revalidateConsignment();
+  return { success: true };
+}
+
+/** Surat Retur: serah fisik barang tidak sesuai ke supplier. */
+export async function createConsignmentRetur(data: {
+  rt_tanggal: string;
+  penerima?: string;
+  no_referensi?: string;
+  catatan?: string;
+  items: { gr_item_id: number; qty: number }[];
+}) {
+  const { supabase, user } = await requireUser();
+  if (!user) return { error: "Tidak terautentikasi." };
+  const items = (data.items || []).filter((i) => Number(i.qty) > 0);
+  if (items.length === 0) return { error: "Pilih minimal satu barang retur." };
+  if (items.some((i) => !isPositiveInt(i.qty))) return { error: "Qty retur harus bilangan bulat > 0." };
+  if (new Set(items.map((i) => i.gr_item_id)).size !== items.length)
+    return { error: "Item retur yang sama tidak boleh muncul dua kali." };
+  if (!data.rt_tanggal) return { error: "Tanggal retur wajib diisi." };
+
+  const ids = items.map((i) => i.gr_item_id);
+  const { data: rows } = await supabase
+    .from("vendor_consignment_gr_items")
+    .select("id, part_id, part_number, part_name, satuan, qty_kirim, qty_terima, qty_ditutup, alasan_tidak_sesuai, vendor_consignment_gr(vendor_id, cabang_id)")
+    .in("id", ids);
+  const byId = new Map((rows || []).map((r: any) => [r.id, r]));
+  if (items.some((i) => !byId.has(i.gr_item_id))) return { error: "Ada item retur yang tidak ditemukan." };
+  const heads = (rows || []).map((r: any) => rel(r, "vendor_consignment_gr"));
+  const vendorId = heads[0]?.vendor_id;
+  const cabangId = heads[0]?.cabang_id;
+  if (heads.some((h: any) => h?.vendor_id !== vendorId || h?.cabang_id !== cabangId))
+    return { error: "Satu Surat Retur hanya untuk satu vendor dan satu gudang." };
+
+  const links = await fetchReturLinks(supabase, ids);
+  for (const i of items) {
+    const r: any = byId.get(i.gr_item_id);
+    if (!needsPhysicalReturn(r.alasan_tidak_sesuai))
+      return { error: `${r.part_number}: alasan "kurang" / data lama tidak punya barang fisik untuk diretur.` };
+    const st = computeReturState(r, links);
+    if (Number(i.qty) > st.qty_perlu_serah)
+      return { error: `${r.part_number}: sisa barang yang belum diserahkan ${st.qty_perlu_serah}, diisi ${i.qty}.` };
+  }
+
+  const { data: kode, error: kodeError } = await supabase.rpc("generate_vendor_consignment_retur_kode");
+  if (kodeError || !kode) return { error: kodeError?.message || "Gagal membuat kode Surat Retur." };
+
+  const { data: rt, error: rtErr } = await supabase
+    .from("vendor_consignment_retur")
+    .insert([
+      {
+        rt_kode: kode as string,
+        rt_tanggal: data.rt_tanggal,
+        vendor_id: vendorId,
+        cabang_id: cabangId,
+        penerima: data.penerima?.trim() || null,
+        no_referensi: data.no_referensi?.trim() || null,
+        catatan: data.catatan?.trim() || null,
+        created_by: user.id,
+      },
+    ])
+    .select()
+    .single();
+  if (rtErr) return { error: rtErr.message };
+  const removeRt = async () => {
+    await supabase.from("vendor_consignment_retur").delete().eq("id", rt.id);
+  };
+
+  const { error: itemsErr } = await supabase.from("vendor_consignment_retur_items").insert(
+    items.map((i) => {
+      const r: any = byId.get(i.gr_item_id);
+      return {
+        retur_id: rt.id,
+        gr_item_id: r.id,
+        part_id: r.part_id,
+        part_number: r.part_number,
+        part_name: r.part_name,
+        satuan: r.satuan,
+        qty: Number(i.qty),
+      };
+    }),
+  );
+  if (itemsErr) {
+    await removeRt();
+    return { error: itemsErr.message };
+  }
+
+  // Cek ulang: Surat Retur lain yang dibuat bersamaan.
+  const after = await fetchReturLinks(supabase, ids);
+  for (const i of items) {
+    const r: any = byId.get(i.gr_item_id);
+    const diserahkan = (after.serahByItem.get(r.id) || []).reduce((a, s) => a + s.qty, 0);
+    if (diserahkan > Number(r.qty_kirim) - Number(r.qty_terima)) {
+      await removeRt();
+      return { error: `${r.part_number}: qty retur bentrok dengan Surat Retur lain. Muat ulang data.` };
+    }
+  }
+
+  await syncReturStatus(supabase, ids);
+  revalidateConsignment();
+  return { success: true, data: rt };
+}
+
+export async function getConsignmentReturDocs() {
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("vendor_consignment_retur")
+    .select("*, vendors(vendor_name, vendor_no), cabang(nama_cabang), vendor_consignment_retur_items(id, part_number, part_name, satuan, qty)")
+    .order("rt_tanggal", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(1000);
+  if (error) return { data: [], error: error.message };
+  return { data: data || [], error: null as string | null };
+}
+
+/** Detail Surat Retur (untuk cetak). */
+export async function getConsignmentReturDoc(id: number) {
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("vendor_consignment_retur")
+    .select(
+      "*, vendors(vendor_name, vendor_no, address, pic_name, contact_name, telephone), cabang(nama_cabang), vendor_consignment_retur_items(*, vendor_consignment_gr_items(alasan_tidak_sesuai, catatan_komplain, qty_kirim, qty_terima, vendor_consignment_gr(gr_kode, gr_tanggal, no_surat_jalan, prs(pr_kode))))",
+    )
+    .eq("id", id)
+    .maybeSingle();
+  if (error) return { data: null, error: error.message };
+  if (!data) return { data: null, error: "Surat Retur tidak ditemukan." };
+  data.vendor_consignment_retur_items = (data.vendor_consignment_retur_items || []).sort((a: any, b: any) => a.id - b.id);
+  return { data, error: null as string | null };
+}
+
+/** Hapus Surat Retur (pembuat atau moderator/admin/PPIC); tidak ada efek stok. */
+export async function deleteConsignmentRetur(id: number) {
+  const { supabase, user } = await requireUser();
+  if (!user) return { error: "Session expired" };
+  const { data: rt } = await supabase
+    .from("vendor_consignment_retur")
+    .select("id, rt_kode, created_by, vendor_consignment_retur_items(gr_item_id)")
+    .eq("id", id)
+    .maybeSingle();
+  if (!rt) return { error: "Surat Retur tidak ditemukan." };
+  const roles = await getRoleNames(supabase, user.id);
+  if (!isConsignmentManager(roles) && rt.created_by !== user.id)
+    return { error: "Hanya pembuat atau moderator/admin/PPIC yang dapat menghapus Surat Retur." };
+  const { error } = await supabase.from("vendor_consignment_retur").delete().eq("id", id);
+  if (error) return { error: error.message };
+  await syncReturStatus(
+    supabase,
+    (rt.vendor_consignment_retur_items || []).map((i: any) => i.gr_item_id),
+  );
+  await writeLog(supabase, user, {
+    doc_type: "retur",
+    doc_id: id,
+    doc_kode: rt.rt_kode,
+    action: "delete",
+    summary: `Surat Retur ${rt.rt_kode} dihapus.`,
+  });
   revalidateConsignment();
   return { success: true };
 }
@@ -860,6 +1524,149 @@ export async function adjustConsignmentStock(data: {
   return { success: true, delta };
 }
 
+const today = () => new Date().toISOString().slice(0, 10);
+
+async function requireConsignmentManager(action: string) {
+  const { supabase, user } = await requireUser();
+  if (!user) return { error: "Session expired" as string, supabase, user: null };
+  const roles = await getRoleNames(supabase, user.id);
+  if (!isConsignmentManager(roles))
+    return { error: `Hanya moderator/admin/PPIC yang dapat ${action}.`, supabase, user: null };
+  return { error: null, supabase, user };
+}
+
+/**
+ * Koreksi qty stok konsinyasi (+/-) di luar stock opname, mis. salah hitung
+ * saat GR lama. Tercatat di kartu stok sebagai KOREKSI.
+ */
+export async function correctConsignmentStock(data: {
+  vendorId: number;
+  cabangId: number;
+  partId: number;
+  delta: number;
+  catatan: string;
+}) {
+  const auth = await requireConsignmentManager("mengoreksi stok konsinyasi");
+  if (auth.error || !auth.user) return { error: auth.error };
+  const { supabase, user } = auth;
+  const delta = Number(data.delta);
+  if (!Number.isInteger(delta) || delta === 0) return { error: "Qty koreksi harus bilangan bulat selain 0." };
+  const catatan = data.catatan?.trim();
+  if (!catatan) return { error: "Alasan koreksi wajib diisi." };
+
+  const res = await applyConsignmentChanges(
+    supabase,
+    [
+      {
+        vendorId: data.vendorId,
+        cabangId: data.cabangId,
+        partId: data.partId,
+        delta,
+        notes: `Koreksi qty ${delta > 0 ? "+" : ""}${delta}. ${catatan}`,
+      },
+    ],
+    { type: "KOREKSI", referenceId: `KOREKSI-${today()}`, actorId: user.id },
+  );
+  if (!res.ok) return { error: res.error };
+  revalidatePath("/vendor-consignment/stock");
+  return { success: true };
+}
+
+/**
+ * Pindah stok konsinyasi ke gudang dan/atau vendor lain (koreksi salah catat,
+ * part tetap). Bukan pengganti Item Transfer untuk pengiriman fisik ke site.
+ */
+export async function moveConsignmentStock(data: {
+  vendorId: number;
+  cabangId: number;
+  partId: number;
+  toVendorId: number;
+  toCabangId: number;
+  qty: number;
+  catatan: string;
+}) {
+  const auth = await requireConsignmentManager("memindahkan stok konsinyasi");
+  if (auth.error || !auth.user) return { error: auth.error };
+  const { supabase, user } = auth;
+  const qty = Number(data.qty);
+  if (!isPositiveInt(qty)) return { error: "Qty pindah harus bilangan bulat > 0." };
+  if (!data.toVendorId || !data.toCabangId) return { error: "Vendor & gudang tujuan wajib dipilih." };
+  if (Number(data.toVendorId) === Number(data.vendorId) && Number(data.toCabangId) === Number(data.cabangId))
+    return { error: "Vendor & gudang tujuan sama dengan asal." };
+  const catatan = data.catatan?.trim();
+  if (!catatan) return { error: "Alasan pindah wajib diisi." };
+
+  const [{ data: fromNames }, { data: toNames }] = await Promise.all([
+    supabase.from("cabang").select("nama_cabang").eq("id", data.cabangId).maybeSingle(),
+    supabase.from("cabang").select("nama_cabang").eq("id", data.toCabangId).maybeSingle(),
+  ]);
+  const { data: vendors } = await supabase
+    .from("vendors")
+    .select("id, vendor_name")
+    .in("id", [data.vendorId, data.toVendorId]);
+  const vName = (id: number) => (vendors || []).find((v: any) => v.id === Number(id))?.vendor_name ?? id;
+  const from = `${vName(data.vendorId)} @ ${fromNames?.nama_cabang ?? data.cabangId}`;
+  const to = `${vName(data.toVendorId)} @ ${toNames?.nama_cabang ?? data.toCabangId}`;
+
+  // Pengurangan dulu: kalau stok asal tidak cukup, tidak ada yang berubah.
+  const res = await applyConsignmentChanges(
+    supabase,
+    [
+      { vendorId: data.vendorId, cabangId: data.cabangId, partId: data.partId, delta: -qty, notes: `Pindah ke ${to}. ${catatan}` },
+      {
+        vendorId: Number(data.toVendorId),
+        cabangId: Number(data.toCabangId),
+        partId: data.partId,
+        delta: qty,
+        notes: `Pindah dari ${from}. ${catatan}`,
+      },
+    ],
+    { type: "KOREKSI_PINDAH", referenceId: `PINDAH-${today()}`, actorId: user.id },
+  );
+  if (!res.ok) return { error: res.error };
+  revalidatePath("/vendor-consignment/stock");
+  return { success: true };
+}
+
+/**
+ * Input saldo stok konsinyasi manual (vendor + gudang + part), mis. migrasi
+ * stok titipan lama yang belum pernah di-GR. Catatan: stok ini tidak punya
+ * GR/PR, jadi kalau nanti dipakai & direkonsil, PO Rekonsil butuh item PR
+ * Konsinyasi yang sudah di-GR untuk alokasi FIFO.
+ */
+export async function addConsignmentStockInitial(data: {
+  vendorId: number;
+  cabangId: number;
+  partId: number;
+  qty: number;
+  catatan: string;
+}) {
+  const auth = await requireConsignmentManager("menambah stok awal konsinyasi");
+  if (auth.error || !auth.user) return { error: auth.error };
+  const { supabase, user } = auth;
+  if (!data.vendorId || !data.cabangId || !data.partId) return { error: "Vendor, gudang, dan part wajib dipilih." };
+  if (!isPositiveInt(data.qty)) return { error: "Qty harus bilangan bulat > 0." };
+  const catatan = data.catatan?.trim();
+  if (!catatan) return { error: "Catatan wajib diisi." };
+
+  const { data: part } = await supabase
+    .from("barang")
+    .select("id")
+    .eq("id", data.partId)
+    .is("deleted_at", null)
+    .maybeSingle();
+  if (!part) return { error: "Part tidak ditemukan di master barang." };
+
+  const res = await applyConsignmentChanges(
+    supabase,
+    [{ vendorId: data.vendorId, cabangId: data.cabangId, partId: data.partId, delta: Number(data.qty), notes: `Saldo awal. ${catatan}` }],
+    { type: "SALDO_AWAL", referenceId: `SALDO-${today()}`, actorId: user.id },
+  );
+  if (!res.ok) return { error: res.error };
+  revalidatePath("/vendor-consignment/stock");
+  return { success: true };
+}
+
 /**
  * Item MR site tujuan yang masih outstanding + stok konsinyasi vendor di
  * gudang asal -- untuk tombol "Ambil dari MR Site" di Item Transfer
@@ -939,6 +1746,8 @@ export async function getRekonsilCandidates(params: {
   vendorId: number;
   periodeAwal: string;
   periodeAkhir: string;
+  /** Edit rekonsil: baris milik rekonsil ini tetap dianggap kandidat. */
+  rekonsilId?: number | null;
 }) {
   const supabase = await createClient();
   if (!params.cabangId || !params.vendorId || !params.periodeAwal || !params.periodeAkhir)
@@ -966,7 +1775,7 @@ export async function getRekonsilCandidates(params: {
   const ids = (rows || []).map((r: any) => r.id);
   const [{ data: reconciled }, { data: openReturns }] = await Promise.all([
     ids.length
-      ? supabase.from("vendor_consignment_rekonsil_items").select("spb_detail_id").in("spb_detail_id", ids)
+      ? supabase.from("vendor_consignment_rekonsil_items").select("spb_detail_id, rekonsil_id").in("spb_detail_id", ids)
       : Promise.resolve({ data: [] as any[] }),
     ids.length
       ? supabase
@@ -976,7 +1785,11 @@ export async function getRekonsilCandidates(params: {
           .eq("return_spb.approval_status", "open")
       : Promise.resolve({ data: [] as any[] }),
   ]);
-  const reconciledSet = new Set((reconciled || []).map((r: any) => r.spb_detail_id));
+  const reconciledSet = new Set(
+    (reconciled || [])
+      .filter((r: any) => !params.rekonsilId || r.rekonsil_id !== params.rekonsilId)
+      .map((r: any) => r.spb_detail_id),
+  );
   const openReturnSet = new Set((openReturns || []).map((r: any) => r.spb_dtl_id));
 
   const data: any[] = [];
@@ -1088,6 +1901,180 @@ export async function createRekonsil(data: {
 
   revalidatePath("/vendor-consignment/rekonsil");
   return { success: true, data: rk };
+}
+
+export type RekonsilEditInput = {
+  rk_tanggal: string;
+  periode_awal: string;
+  periode_akhir: string;
+  pic_admin?: string;
+  pic_pjo?: string;
+  catatan?: string;
+  spb_detail_ids: number[];
+};
+
+/**
+ * Edit Rekonsil Site (BAST ikut data terbaru saat dicetak ulang).
+ *  - Draft  : tanggal, periode, PIC, catatan, dan baris SPB (tambah/hapus).
+ *             Pembuat atau moderator/admin/PPIC.
+ *  - Final  : hanya PIC & catatan (BAST sudah ditandatangani; ubah baris
+ *             SPB -> kembalikan ke draft dulu). Purchasing/moderator/admin/PPIC.
+ *  - Sudah PO: tidak bisa diedit.
+ * Site & vendor tidak bisa diubah (buat rekonsil baru).
+ */
+export async function updateRekonsil(id: number, data: RekonsilEditInput) {
+  const { supabase, user } = await requireUser();
+  if (!user) return { error: "Session expired" };
+  const { data: rk } = await supabase
+    .from("vendor_consignment_rekonsil")
+    .select("*, vendor_consignment_rekonsil_items(id, spb_detail_id, qty)")
+    .eq("id", id)
+    .maybeSingle();
+  if (!rk) return { error: "Rekonsil tidak ditemukan." };
+  if (rk.po_id) return { error: "Rekonsil sudah punya PO, tidak bisa diedit." };
+  const roles = await getRoleNames(supabase, user.id);
+  const isMod = isConsignmentManager(roles);
+
+  const header = {
+    pic_admin: data.pic_admin?.trim() || null,
+    pic_pjo: data.pic_pjo?.trim() || null,
+    catatan: data.catatan?.trim() || null,
+  };
+  const oldItems: any[] = rk.vendor_consignment_rekonsil_items || [];
+
+  if (rk.status === "final") {
+    if (!isMod && !roles.includes("purchasing"))
+      return { error: "Hanya purchasing/moderator/admin/PPIC yang dapat mengedit rekonsil final." };
+    const { data: upd, error } = await supabase
+      .from("vendor_consignment_rekonsil")
+      .update(header)
+      .eq("id", id)
+      .eq("status", "final")
+      .is("po_id", null)
+      .select("id");
+    if (error) return { error: error.message };
+    if (!upd || upd.length === 0) return { error: "Rekonsil berubah (sudah ada PO / dikembalikan ke draft). Muat ulang." };
+    await writeLog(supabase, user, {
+      doc_type: "rekonsil",
+      doc_id: id,
+      doc_kode: rk.rk_kode,
+      action: "edit",
+      summary: "Edit rekonsil final: PIC / catatan.",
+      changes: {
+        before: { pic_admin: rk.pic_admin, pic_pjo: rk.pic_pjo, catatan: rk.catatan },
+        after: header,
+      },
+    });
+    revalidatePath("/vendor-consignment/rekonsil");
+    return { success: true };
+  }
+
+  if (!isMod && rk.created_by !== user.id)
+    return { error: "Hanya pembuat atau moderator/admin/PPIC yang dapat mengedit rekonsil draft." };
+  if (!data.rk_tanggal || !data.periode_awal || !data.periode_akhir)
+    return { error: "Tanggal dan periode wajib diisi." };
+  const wanted = Array.from(new Set(data.spb_detail_ids || []));
+  if (wanted.length === 0) return { error: "Pilih minimal satu baris SPB." };
+
+  const candidates = await getRekonsilCandidates({
+    cabangId: rk.cabang_id,
+    vendorId: rk.vendor_id,
+    periodeAwal: data.periode_awal,
+    periodeAkhir: data.periode_akhir,
+    rekonsilId: id,
+  });
+  if (candidates.error) return { error: candidates.error };
+  const byId = new Map(candidates.data.map((c: any) => [c.spb_detail_id, c]));
+  if (wanted.some((d) => !byId.has(d)))
+    return {
+      error: "Sebagian baris SPB di luar periode, sudah direkonsil dokumen lain, atau tidak lagi memenuhi syarat. Tarik ulang data.",
+    };
+
+  const oldByDetail = new Map(oldItems.map((i) => [i.spb_detail_id, i]));
+  const wantedSet = new Set(wanted);
+  const removed = oldItems.filter((i) => !wantedSet.has(i.spb_detail_id));
+  const added = wanted.filter((d) => !oldByDetail.has(d)).map((d) => byId.get(d));
+  // Qty baris lama ikut diperbarui (mis. ada Return SPB sejak rekonsil dibuat).
+  const qtyChanged = wanted
+    .filter((d) => oldByDetail.has(d) && Number(oldByDetail.get(d).qty) !== Number(byId.get(d).qty))
+    .map((d) => ({ id: oldByDetail.get(d).id, qty: byId.get(d).qty }));
+
+  const { data: upd, error: headErr } = await supabase
+    .from("vendor_consignment_rekonsil")
+    .update({ ...header, rk_tanggal: data.rk_tanggal, periode_awal: data.periode_awal, periode_akhir: data.periode_akhir })
+    .eq("id", id)
+    .eq("status", "draft")
+    .select("id");
+  if (headErr) return { error: headErr.message };
+  if (!upd || upd.length === 0) return { error: "Rekonsil sudah final. Muat ulang." };
+
+  if (removed.length) {
+    const { error } = await supabase
+      .from("vendor_consignment_rekonsil_items")
+      .delete()
+      .in("id", removed.map((i) => i.id));
+    if (error) return { error: error.message };
+  }
+  for (const q of qtyChanged) {
+    const { error } = await supabase.from("vendor_consignment_rekonsil_items").update({ qty: q.qty }).eq("id", q.id);
+    if (error) return { error: error.message };
+  }
+  if (added.length) {
+    const { error } = await supabase.from("vendor_consignment_rekonsil_items").insert(
+      added.map((c: any) => ({
+        rekonsil_id: id,
+        spb_detail_id: c.spb_detail_id,
+        spb_id: c.spb_id,
+        spb_no: c.spb_no,
+        spb_tanggal: c.spb_tanggal,
+        part_id: c.part_id,
+        part_number: c.part_number,
+        part_name: c.part_name,
+        satuan: c.satuan,
+        qty: c.qty,
+      })),
+    );
+    if (error)
+      return {
+        error:
+          error.code === "23505"
+            ? "Sebagian baris SPB baru saja direkonsil oleh dokumen lain. Baris lain sudah tersimpan; tarik ulang data."
+            : error.message,
+      };
+  }
+
+  const changes: string[] = [];
+  if (data.rk_tanggal !== String(rk.rk_tanggal).slice(0, 10)) changes.push("tanggal");
+  if (data.periode_awal !== String(rk.periode_awal).slice(0, 10) || data.periode_akhir !== String(rk.periode_akhir).slice(0, 10))
+    changes.push("periode");
+  if (header.pic_admin !== rk.pic_admin || header.pic_pjo !== rk.pic_pjo) changes.push("PIC");
+  if (header.catatan !== rk.catatan) changes.push("catatan");
+  if (added.length) changes.push(`${added.length} baris SPB ditambah`);
+  if (removed.length) changes.push(`${removed.length} baris SPB dihapus`);
+  if (qtyChanged.length) changes.push(`${qtyChanged.length} qty baris diperbarui`);
+  await writeLog(supabase, user, {
+    doc_type: "rekonsil",
+    doc_id: id,
+    doc_kode: rk.rk_kode,
+    action: "edit",
+    summary: `Edit rekonsil draft: ${changes.join(", ") || "tanpa perubahan"}.`,
+    changes: {
+      before: {
+        rk_tanggal: rk.rk_tanggal,
+        periode_awal: rk.periode_awal,
+        periode_akhir: rk.periode_akhir,
+        pic_admin: rk.pic_admin,
+        pic_pjo: rk.pic_pjo,
+        catatan: rk.catatan,
+      },
+      after: { rk_tanggal: data.rk_tanggal, periode_awal: data.periode_awal, periode_akhir: data.periode_akhir, ...header },
+      added: added.map((c: any) => `${c.spb_no} ${c.part_number}`),
+      removed: removed.map((i) => i.spb_detail_id),
+    },
+  });
+
+  revalidatePath("/vendor-consignment/rekonsil");
+  return { success: true };
 }
 
 export async function getRekonsilList() {

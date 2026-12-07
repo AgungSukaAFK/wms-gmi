@@ -314,9 +314,22 @@ export const flows: Flow[] = [
         short: "GR",
         title: "Terima Barang Titipan (GR)",
         who: "Warehouse",
-        input: ["Pilih PR Konsinyasi, isi no. surat jalan supplier dan qty diterima. Selisih dicatat sebagai komplain."],
-        stock: { kind: "in", text: "Masuk ke Stok Konsinyasi (terpisah dari stok GMI)." },
+        input: [
+          "Pilih PR Konsinyasi, isi no. surat jalan supplier, qty kirim dan qty sesuai.",
+          "Qty tidak sesuai wajib diberi alasan (rusak / salah part / kurang / lainnya) dan jadi retur.",
+        ],
+        stock: { kind: "in", text: "Hanya qty sesuai yang masuk ke Stok Konsinyasi (terpisah dari stok GMI)." },
         url: "/vendor-consignment/gr/create",
+      },
+      {
+        short: "Retur",
+        title: "Retur & Kirim Ulang",
+        who: "Warehouse / Purchasing",
+        input: [
+          "Serahkan barang tidak sesuai ke supplier lewat Surat Retur (menu Retur Konsinyasi).",
+          "Kiriman pengganti diterima lewat Terima Kirim Ulang (GR baru yang terhubung ke retur). Kalau supplier tidak mengganti, tutup retur dan qty-nya kembali jadi sisa PR.",
+        ],
+        url: "/vendor-consignment/retur",
       },
       {
         short: "IT / SPB",

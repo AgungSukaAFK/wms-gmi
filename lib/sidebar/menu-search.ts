@@ -60,6 +60,7 @@ const MENU_KEYWORDS: Record<string, string[]> = {
   "/so-reguler/consignment/customer-stock": ["konsinyasi", "stok customer", "customer stock"],
   "/vendor-consignment/pr": ["konsinyasi vendor", "titipan", "pr"],
   "/vendor-consignment/gr": ["konsinyasi vendor", "titipan", "gr", "goods receipt"],
+  "/vendor-consignment/retur": ["konsinyasi vendor", "titipan", "retur", "kirim ulang", "tidak sesuai", "surat retur"],
   "/vendor-consignment/stock": ["konsinyasi vendor", "titipan", "stok"],
   "/vendor-consignment/rekonsil": ["konsinyasi vendor", "rekonsiliasi", "bast", "berita acara"],
   "/maintenance": ["hm", "pms", "service", "servis", "unit", "perawatan", "hour meter"],

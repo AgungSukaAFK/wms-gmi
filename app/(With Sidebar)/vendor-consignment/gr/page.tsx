@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { Plus, Loader2, PackageCheck, Eye, Trash2, Printer, CheckCircle2, MapPin } from "lucide-react";
+import { Plus, Loader2, PackageCheck, Eye, Trash2, Printer, CheckCircle2, MapPin, Pencil, RotateCcw, Undo2 } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { createClient } from "@/lib/supabase/client";
 import { Content } from "@/components/content";
@@ -64,13 +64,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { formatDate } from "@/lib/utils";
+import { formatDate, formatDateTime } from "@/lib/utils";
 import { VendorPicker, type VendorOption } from "@/components/vendor-consignment/vendor-picker";
 import {
   deleteConsignmentGr,
   getConsignmentGrList,
+  getConsignmentLogs,
   resolveConsignmentGrComplaint,
 } from "@/services/vendor-consignment-actions";
+import { ALASAN_LABEL, returStatusLabel } from "@/lib/vendor-consignment-labels";
 
 // Harus sama dengan kolom yang dicari di `filtered`.
 const GR_SEARCH_FIELDS = ["Kode GR", "Surat Jalan", "Kode PR", "Vendor"];
@@ -154,6 +156,13 @@ export default function ConsignmentGrPage() {
   const [bastOpen, setBastOpen] = useState(false);
   const [bastVendor, setBastVendor] = useState<VendorOption | null>(null);
   const [bastBulan, setBastBulan] = useState(new Date().toISOString().slice(0, 7));
+
+  const [logs, setLogs] = useState<any[]>([]);
+  useEffect(() => {
+    setLogs([]);
+    if (!detailId) return;
+    getConsignmentLogs("gr", detailId).then((res) => setLogs(res.data || []));
+  }, [detailId]);
 
   const load = async () => {
     setLoading(true);
@@ -337,9 +346,16 @@ export default function ConsignmentGrPage() {
         return (
           <TableCell className="font-bold text-xs">
             {gr.gr_kode}
+            {(gr.vendor_consignment_gr_items || []).some((i: any) => i.retur_of_item_id) && (
+              <Badge variant="outline" className="ml-1.5 text-[9px] font-bold border-blue-300 text-blue-700 dark:text-blue-300">
+                Kirim ulang
+              </Badge>
+            )}
             {hasOpenComplaint(gr) && (
               <Badge variant="destructive" className="ml-1.5 text-[9px] font-bold">
-                Komplain
+                {(gr.vendor_consignment_gr_items || []).some((i: any) => i.resolution_status === "open" && i.qty_kirim > i.qty_terima)
+                  ? "Retur"
+                  : "Komplain"}
               </Badge>
             )}
           </TableCell>
@@ -545,6 +561,20 @@ export default function ConsignmentGrPage() {
                         <Eye className="mr-2 h-4 w-4" /> Lihat Detail
                       </DropdownMenuItem>
                       {canManage && (
+                        <DropdownMenuItem asChild>
+                          <Link href={`/vendor-consignment/gr/${gr.id}/edit`}>
+                            <Pencil className="mr-2 h-4 w-4" /> Edit
+                          </Link>
+                        </DropdownMenuItem>
+                      )}
+                      {hasOpenComplaint(gr) && (
+                        <DropdownMenuItem asChild>
+                          <Link href={`/vendor-consignment/retur?search=${encodeURIComponent(gr.gr_kode)}`}>
+                            <Undo2 className="mr-2 h-4 w-4" /> Lihat Retur
+                          </Link>
+                        </DropdownMenuItem>
+                      )}
+                      {canManage && (
                         <DropdownMenuItem
                           className="text-destructive focus:text-destructive"
                           onSelect={() => setDeleteTarget(gr)}
@@ -575,7 +605,7 @@ export default function ConsignmentGrPage() {
       </Content>
 
       <Dialog open={!!detail} onOpenChange={(o) => !o && setDetailId(null)}>
-        <DialogContent className="sm:max-w-3xl">
+        <DialogContent className="sm:max-w-4xl">
           <DialogHeader>
             <DialogTitle>{detail?.gr_kode}</DialogTitle>
             <DialogDescription>
@@ -584,57 +614,111 @@ export default function ConsignmentGrPage() {
               {detail?.catatan ? ` · ${detail.catatan}` : ""}
             </DialogDescription>
           </DialogHeader>
-          <div className="border rounded-lg overflow-x-auto">
+          <div className="border rounded-lg overflow-auto max-h-[55vh]">
             <Table>
               <TableHeader className="bg-muted/50">
                 <TableRow className="h-9">
                   <TableHead className="text-[10px] font-black uppercase text-muted-foreground">Part</TableHead>
                   <TableHead className="text-right text-[10px] font-black uppercase text-muted-foreground">Kirim</TableHead>
                   <TableHead className="text-right text-[10px] font-black uppercase text-muted-foreground">Sesuai</TableHead>
-                  <TableHead className="text-[10px] font-black uppercase text-muted-foreground">Komplain</TableHead>
+                  <TableHead className="text-right text-[10px] font-black uppercase text-muted-foreground">Tdk Sesuai</TableHead>
+                  <TableHead className="text-[10px] font-black uppercase text-muted-foreground">Komplain / Retur</TableHead>
                   <TableHead className="w-36" />
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {(detail?.vendor_consignment_gr_items || []).map((i: any) => (
-                  <TableRow key={i.id} className="h-12">
-                    <TableCell>
-                      <code className="block text-xs font-bold">{i.part_number}</code>
-                      <span className="block text-[10px] text-muted-foreground">{i.part_name}</span>
-                    </TableCell>
-                    <TableCell className="text-right text-xs">
-                      {i.qty_kirim} {i.satuan}
-                    </TableCell>
-                    <TableCell className="text-right text-xs font-bold">{i.qty_terima}</TableCell>
-                    <TableCell className="text-xs max-w-64">
-                      {i.status === "komplain" ? (
-                        <div className="space-y-1">
-                          <p>{i.catatan_komplain}</p>
-                          {i.resolution_status === "selesai" && (
-                            <p className="text-[10px] text-green-700">Selesai: {i.catatan_resolusi}</p>
-                          )}
-                        </div>
-                      ) : (
-                        <span className="text-muted-foreground">-</span>
-                      )}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      {i.resolution_status === "open" && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-7 gap-1 text-[10px]"
-                          onClick={() => setResolveTarget(i)}
-                        >
-                          <CheckCircle2 className="h-3 w-3" /> Tandai Selesai
-                        </Button>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {(detail?.vendor_consignment_gr_items || []).map((i: any) => {
+                  const tidak = i.qty_kirim - i.qty_terima;
+                  const st = returStatusLabel(i.retur);
+                  return (
+                    <TableRow key={i.id} className="h-12 align-top">
+                      <TableCell>
+                        <code className="block text-xs font-bold">{i.part_number}</code>
+                        <span className="block text-[10px] text-muted-foreground">{i.part_name}</span>
+                        {i.retur_of_gr_kode && (
+                          <span className="mt-0.5 flex items-center gap-1 text-[10px] font-semibold text-blue-700 dark:text-blue-300">
+                            <RotateCcw className="h-3 w-3" /> Kirim ulang retur {i.retur_of_gr_kode}
+                          </span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right text-xs">
+                        {i.qty_kirim} {i.satuan}
+                      </TableCell>
+                      <TableCell className="text-right text-xs font-bold">{i.qty_terima}</TableCell>
+                      <TableCell className={`text-right text-xs font-bold ${tidak > 0 ? "text-destructive" : "text-muted-foreground"}`}>
+                        {tidak}
+                      </TableCell>
+                      <TableCell className="text-xs max-w-72">
+                        {i.status === "komplain" ? (
+                          <div className="space-y-1">
+                            <p>
+                              {i.alasan_tidak_sesuai && (
+                                <span className="font-semibold">{ALASAN_LABEL[i.alasan_tidak_sesuai] || i.alasan_tidak_sesuai}: </span>
+                              )}
+                              {i.catatan_komplain}
+                            </p>
+                            {tidak > 0 && i.retur && (
+                              <>
+                                <Badge variant="outline" className={`text-[9px] font-bold border-0 ${st.tone}`}>
+                                  {st.label}
+                                </Badge>
+                                <p className="text-[10px] text-muted-foreground">
+                                  Diserahkan {i.retur.qty_diserahkan}
+                                  {(i.serah_list || []).length > 0 && ` (${i.serah_list.map((x: any) => x.rt_kode).join(", ")})`}
+                                  {" · "}Kirim ulang {i.retur.qty_kirim_ulang}
+                                  {(i.kirim_ulang_list || []).length > 0 &&
+                                    ` (${i.kirim_ulang_list.map((x: any) => x.gr_kode).join(", ")})`}
+                                  {i.retur.qty_ditutup > 0 && ` · Ditutup ${i.retur.qty_ditutup}`}
+                                  {i.retur.qty_outstanding > 0 && ` · Sisa ${i.retur.qty_outstanding}`}
+                                </p>
+                              </>
+                            )}
+                            {i.catatan_resolusi && (
+                              <p className="text-[10px] text-green-700">Catatan selesai: {i.catatan_resolusi}</p>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-muted-foreground">-</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        {i.resolution_status === "open" && tidak === 0 && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-7 gap-1 text-[10px]"
+                            onClick={() => setResolveTarget(i)}
+                          >
+                            <CheckCircle2 className="h-3 w-3" /> Tandai Selesai
+                          </Button>
+                        )}
+                        {tidak > 0 && i.retur && !i.retur.tuntas && (
+                          <Link href={`/vendor-consignment/retur?search=${encodeURIComponent(detail?.gr_kode || "")}`}>
+                            <Button variant="outline" size="sm" className="h-7 gap-1 text-[10px]">
+                              <Undo2 className="h-3 w-3" /> Proses Retur
+                            </Button>
+                          </Link>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           </div>
+          {logs.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[10px] font-black uppercase text-muted-foreground">Riwayat edit</p>
+              <ul className="max-h-32 overflow-auto space-y-1 text-[11px]">
+                {logs.map((l) => (
+                  <li key={l.id}>
+                    <span className="text-muted-foreground">{formatDateTime(l.created_at)} · {l.user_nama || "-"}:</span>{" "}
+                    {l.summary}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </DialogContent>
       </Dialog>
 
@@ -699,7 +783,7 @@ export default function ConsignmentGrPage() {
         open={!!deleteTarget}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
         title={`Hapus GR ${deleteTarget?.gr_kode ?? ""}?`}
-        description="Stok konsinyasi yang masuk lewat GR ini akan dikurangi kembali. Ditolak kalau barangnya sudah ditransfer/dipakai. Tindakan ini tidak bisa dibatalkan."
+        description="Stok konsinyasi yang masuk lewat GR ini akan dikurangi kembali. Ditolak kalau barangnya sudah ditransfer/dipakai, returnya sudah dikirim ulang, atau sudah diserahkan lewat Surat Retur. Tindakan ini tidak bisa dibatalkan."
         confirmText="Hapus"
         onConfirm={handleDelete}
       />

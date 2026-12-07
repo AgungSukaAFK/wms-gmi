@@ -8,6 +8,7 @@ import { Content } from "@/components/content";
 import { createClient } from "@/lib/supabase/client";
 import { formatDateDocument } from "@/lib/utils";
 import { useGoBack } from "@/hooks/use-go-back";
+import { ALASAN_LABEL } from "@/lib/vendor-consignment-labels";
 
 // BAST serah terima barang konsinyasi bulanan GMI - Supplier: rekap semua
 // GR Konsinyasi satu vendor dalam satu bulan (note #6 flowchart).
@@ -41,6 +42,29 @@ function BastBulananContent() {
           .order("gr_tanggal")
           .order("id"),
       ]);
+      // Kode GR asal untuk baris kirim ulang retur.
+      const parentIds = Array.from(
+        new Set(
+          (rows || []).flatMap((g: any) =>
+            (g.vendor_consignment_gr_items || []).map((i: any) => i.retur_of_item_id).filter(Boolean),
+          ),
+        ),
+      );
+      if (parentIds.length) {
+        const { data: parents } = await supabase
+          .from("vendor_consignment_gr_items")
+          .select("id, vendor_consignment_gr(gr_kode)")
+          .in("id", parentIds);
+        const kode = new Map(
+          (parents || []).map((p: any) => [
+            p.id,
+            (Array.isArray(p.vendor_consignment_gr) ? p.vendor_consignment_gr[0] : p.vendor_consignment_gr)?.gr_kode,
+          ]),
+        );
+        for (const g of rows || [])
+          for (const i of g.vendor_consignment_gr_items || [])
+            if (i.retur_of_item_id) i.retur_of_gr_kode = kode.get(i.retur_of_item_id) ?? null;
+      }
       setVendor(v);
       setGrs(rows || []);
       setLoading(false);
@@ -136,7 +160,12 @@ function BastBulananContent() {
                     <td className="border border-black p-1.5 text-right">{l.qty_kirim}</td>
                     <td className="border border-black p-1.5 text-right font-bold">{l.qty_terima}</td>
                     <td className="border border-black p-1.5 text-[10px]">
-                      {l.status === "komplain" ? `Komplain: ${l.catatan_komplain || "-"}` : "Sesuai"}
+                      {l.retur_of_item_id && <span className="block">Kirim ulang retur {l.retur_of_gr_kode || ""}</span>}
+                      {l.qty_kirim > l.qty_terima
+                        ? `Tidak sesuai ${l.qty_kirim - l.qty_terima} (${ALASAN_LABEL[l.alasan_tidak_sesuai] || "komplain"}): ${l.catatan_komplain || "-"}`
+                        : l.status === "komplain"
+                          ? `Komplain: ${l.catatan_komplain || "-"}`
+                          : "Sesuai"}
                     </td>
                   </tr>
                 ))

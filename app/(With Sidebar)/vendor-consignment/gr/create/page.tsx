@@ -24,7 +24,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { ChevronLeft, PackageCheck, Loader2, Calendar as CalendarIcon, AlertTriangle } from "lucide-react";
+import { ChevronLeft, PackageCheck, Loader2, Calendar as CalendarIcon, AlertTriangle, RotateCcw } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { DatePickerString } from "@/components/date-picker-string";
 import { toYmdLocal } from "@/lib/utils";
@@ -33,17 +33,23 @@ import {
   getConsignmentPrOptionsForGr,
 } from "@/services/vendor-consignment-actions";
 import { useGoBack } from "@/hooks/use-go-back";
+import { ALASAN_LABEL, ALASAN_OPTIONS } from "@/lib/vendor-consignment-labels";
 
 interface GrLine {
+  key: string;
   pr_item_id: number;
+  /** Diisi untuk baris kirim ulang retur GR sebelumnya. */
+  retur_of_item_id: number | null;
+  retur_info: string | null;
   part_number: string;
   part_name: string;
   satuan: string;
-  qty_pr: number;
-  sisa: number;
+  /** Batas qty kirim: sisa PR (baris biasa) / sisa retur (kirim ulang). */
+  max: number;
   qty_kirim: number;
   qty_terima: number;
   komplain: boolean;
+  alasan: string;
   catatan_komplain: string;
 }
 
@@ -51,6 +57,7 @@ function CreateConsignmentGrForm() {
   const router = useRouter();
   const goBack = useGoBack("/vendor-consignment/gr");
   const searchParams = useSearchParams();
+  const presetRetur = Number(searchParams.get("retur")) || null;
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [prOptions, setPrOptions] = useState<any[]>([]);
@@ -75,32 +82,58 @@ function CreateConsignmentGrForm() {
       setLines([]);
       return;
     }
-    setLines(
-      (selectedPr.pr_items || [])
-        .filter((i: any) => i.sisa_gr > 0)
-        .map((i: any) => ({
+    const next: GrLine[] = [];
+    for (const i of selectedPr.pr_items || []) {
+      for (const r of i.open_retur || []) {
+        const preset = presetRetur === r.gr_item_id ? r.qty_outstanding : 0;
+        next.push({
+          key: `r-${r.gr_item_id}`,
           pr_item_id: i.id,
+          retur_of_item_id: r.gr_item_id,
+          retur_info: `${r.gr_kode} · ${ALASAN_LABEL[r.alasan] || "Komplain"}${r.catatan ? `: ${r.catatan}` : ""}`,
           part_number: i.part_number,
           part_name: i.part_name,
           satuan: i.satuan,
-          qty_pr: Number(i.qty) || 0,
-          sisa: i.sisa_gr,
-          qty_kirim: i.sisa_gr,
-          qty_terima: i.sisa_gr,
+          max: r.qty_outstanding,
+          qty_kirim: preset,
+          qty_terima: preset,
           komplain: false,
+          alasan: "",
           catatan_komplain: "",
-        })),
-    );
+        });
+      }
+      if (i.sisa_gr > 0) {
+        const qty = presetRetur ? 0 : i.sisa_gr;
+        next.push({
+          key: `n-${i.id}`,
+          pr_item_id: i.id,
+          retur_of_item_id: null,
+          retur_info: null,
+          part_number: i.part_number,
+          part_name: i.part_name,
+          satuan: i.satuan,
+          max: i.sisa_gr,
+          qty_kirim: qty,
+          qty_terima: qty,
+          komplain: false,
+          alasan: "",
+          catatan_komplain: "",
+        });
+      }
+    }
+    // Baris kirim ulang di atas supaya tidak terlewat.
+    next.sort((a, b) => Number(!!b.retur_of_item_id) - Number(!!a.retur_of_item_id));
+    setLines(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prId, prOptions]);
 
-  const update = (id: number, patch: Partial<GrLine>) =>
+  const update = (key: string, patch: Partial<GrLine>) =>
     setLines((prev) =>
       prev.map((l) => {
-        if (l.pr_item_id !== id) return l;
+        if (l.key !== key) return l;
         const next = { ...l, ...patch };
-        next.qty_kirim = Math.max(0, next.qty_kirim || 0);
-        next.qty_terima = Math.max(0, Math.min(next.qty_terima || 0, next.qty_kirim, next.sisa));
+        next.qty_kirim = Math.max(0, Math.min(next.qty_kirim || 0, next.max));
+        next.qty_terima = Math.max(0, Math.min(next.qty_terima || 0, next.qty_kirim));
         if (next.qty_terima < next.qty_kirim) next.komplain = true;
         return next;
       }),
@@ -111,8 +144,10 @@ function CreateConsignmentGrForm() {
     if (!noSj.trim()) return toast.error("No. surat jalan supplier wajib diisi.");
     const active = lines.filter((l) => l.qty_kirim > 0);
     if (active.length === 0) return toast.error("Isi qty kirim minimal satu item.");
+    const noAlasan = active.find((l) => l.qty_terima < l.qty_kirim && !l.alasan);
+    if (noAlasan) return toast.error(`Pilih alasan tidak sesuai untuk ${noAlasan.part_number}.`);
     const noNote = active.find((l) => l.komplain && !l.catatan_komplain.trim());
-    if (noNote) return toast.error(`Isi catatan komplain untuk ${noNote.part_number}.`);
+    if (noNote) return toast.error(`Isi catatan untuk ${noNote.part_number}.`);
 
     setSaving(true);
     const res = await createConsignmentGr({
@@ -122,9 +157,11 @@ function CreateConsignmentGrForm() {
       catatan,
       items: active.map((l) => ({
         pr_item_id: l.pr_item_id,
+        retur_of_item_id: l.retur_of_item_id,
         qty_kirim: l.qty_kirim,
         qty_terima: l.qty_terima,
         status: l.komplain ? "komplain" : "sesuai",
+        alasan_tidak_sesuai: l.qty_terima < l.qty_kirim ? l.alasan : null,
         catatan_komplain: l.catatan_komplain,
       })),
     });
@@ -170,7 +207,7 @@ function CreateConsignmentGrForm() {
             <Label className="text-[10px] uppercase font-bold text-muted-foreground">PR Konsinyasi</Label>
             <Select value={prId} onValueChange={setPrId}>
               <SelectTrigger className="h-10 text-sm font-bold">
-                <SelectValue placeholder="Pilih PR Konsinyasi yang masih punya sisa..." />
+                <SelectValue placeholder="Pilih PR Konsinyasi yang masih punya sisa / retur..." />
               </SelectTrigger>
               <SelectContent>
                 {prOptions.map((p) => (
@@ -182,7 +219,7 @@ function CreateConsignmentGrForm() {
             </Select>
             {prOptions.length === 0 && (
               <p className="text-[10px] text-muted-foreground">
-                Tidak ada PR Konsinyasi approved yang masih punya sisa barang belum diterima.
+                Tidak ada PR Konsinyasi approved yang masih punya sisa barang / retur menunggu kirim ulang.
               </p>
             )}
           </div>
@@ -216,83 +253,115 @@ function CreateConsignmentGrForm() {
             <TableHeader className="bg-muted/50">
               <TableRow className="h-10 hover:bg-transparent">
                 <TableHead className="text-[10px] font-black uppercase text-muted-foreground">Part</TableHead>
-                <TableHead className="w-24 text-center text-[10px] font-black uppercase text-muted-foreground">Sisa PR</TableHead>
-                <TableHead className="w-28 text-center text-[10px] font-black uppercase text-muted-foreground">Qty Kirim</TableHead>
-                <TableHead className="w-28 text-center text-[10px] font-black uppercase text-muted-foreground">Qty Sesuai</TableHead>
-                <TableHead className="w-24 text-center text-[10px] font-black uppercase text-muted-foreground">Komplain</TableHead>
-                <TableHead className="min-w-56 text-[10px] font-black uppercase text-muted-foreground">Catatan Komplain / Retur</TableHead>
+                <TableHead className="w-28 text-center text-[10px] font-black uppercase text-muted-foreground">Sisa</TableHead>
+                <TableHead className="w-24 text-center text-[10px] font-black uppercase text-muted-foreground">Qty Kirim</TableHead>
+                <TableHead className="w-24 text-center text-[10px] font-black uppercase text-muted-foreground">Qty Sesuai</TableHead>
+                <TableHead className="w-20 text-center text-[10px] font-black uppercase text-muted-foreground">Tdk Sesuai</TableHead>
+                <TableHead className="w-44 text-[10px] font-black uppercase text-muted-foreground">Alasan</TableHead>
+                <TableHead className="w-20 text-center text-[10px] font-black uppercase text-muted-foreground">Komplain</TableHead>
+                <TableHead className="min-w-56 text-[10px] font-black uppercase text-muted-foreground">Catatan</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {lines.length === 0 ? (
                 <TableRow className="h-24 hover:bg-transparent">
-                  <TableCell colSpan={6} className="text-center text-xs italic text-muted-foreground">
+                  <TableCell colSpan={8} className="text-center text-xs italic text-muted-foreground">
                     {selectedPr ? "Semua item PR ini sudah diterima." : "Pilih PR Konsinyasi dulu."}
                   </TableCell>
                 </TableRow>
               ) : (
-                lines.map((l) => (
-                  <TableRow key={l.pr_item_id} className="h-14">
-                    <TableCell>
-                      <span className="font-semibold text-xs">{l.part_name}</span>
-                      <code className="block text-[10px] text-muted-foreground">{l.part_number}</code>
-                    </TableCell>
-                    <TableCell className="text-center text-xs font-bold">
-                      {l.sisa} {l.satuan}
-                    </TableCell>
-                    <TableCell>
-                      <Input
-                        type="number"
-                        min={0}
-                        value={l.qty_kirim}
-                        onChange={(e) => update(l.pr_item_id, { qty_kirim: parseInt(e.target.value) || 0 })}
-                        className="h-8 w-20 mx-auto text-center text-xs"
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <Input
-                        type="number"
-                        min={0}
-                        max={Math.min(l.qty_kirim, l.sisa)}
-                        value={l.qty_terima}
-                        disabled={l.qty_kirim <= 0}
-                        onChange={(e) => update(l.pr_item_id, { qty_terima: parseInt(e.target.value) || 0 })}
-                        className="h-8 w-20 mx-auto text-center text-xs"
-                      />
-                    </TableCell>
-                    <TableCell className="text-center">
-                      <Checkbox
-                        checked={l.komplain}
-                        disabled={l.qty_kirim <= 0 || l.qty_terima < l.qty_kirim}
-                        onCheckedChange={(v) => update(l.pr_item_id, { komplain: Boolean(v) })}
-                      />
-                    </TableCell>
-                    <TableCell>
-                      {l.komplain ? (
+                lines.map((l) => {
+                  const tidak = l.qty_kirim - l.qty_terima;
+                  return (
+                    <TableRow key={l.key} className={`h-14 ${l.retur_of_item_id ? "bg-blue-50/60 dark:bg-blue-950/20" : ""}`}>
+                      <TableCell>
+                        <span className="font-semibold text-xs">{l.part_name}</span>
+                        <code className="block text-[10px] text-muted-foreground">{l.part_number}</code>
+                        {l.retur_of_item_id && (
+                          <span className="mt-1 flex items-center gap-1 text-[10px] font-semibold text-blue-700 dark:text-blue-300">
+                            <RotateCcw className="h-3 w-3 shrink-0" /> Kirim ulang retur {l.retur_info}
+                          </span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-center text-xs font-bold">
+                        {l.max} {l.satuan}
+                        <span className="block text-[9px] font-medium text-muted-foreground">
+                          {l.retur_of_item_id ? "sisa retur" : "sisa PR"}
+                        </span>
+                      </TableCell>
+                      <TableCell>
                         <Input
-                          value={l.catatan_komplain}
-                          onChange={(e) => update(l.pr_item_id, { catatan_komplain: e.target.value })}
-                          placeholder={
-                            l.qty_terima < l.qty_kirim
-                              ? `${l.qty_kirim - l.qty_terima} tidak sesuai: rusak / salah part / ...`
-                              : "Keterangan komplain..."
-                          }
-                          className="h-8 text-xs"
+                          type="number"
+                          min={0}
+                          max={l.max}
+                          value={l.qty_kirim}
+                          onChange={(e) => update(l.key, { qty_kirim: parseInt(e.target.value) || 0 })}
+                          className="h-8 w-20 mx-auto text-center text-xs"
                         />
-                      ) : (
-                        <span className="text-[10px] text-muted-foreground">-</span>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                ))
+                      </TableCell>
+                      <TableCell>
+                        <Input
+                          type="number"
+                          min={0}
+                          max={l.qty_kirim}
+                          value={l.qty_terima}
+                          disabled={l.qty_kirim <= 0}
+                          onChange={(e) => update(l.key, { qty_terima: parseInt(e.target.value) || 0 })}
+                          className="h-8 w-20 mx-auto text-center text-xs"
+                        />
+                      </TableCell>
+                      <TableCell className={`text-center text-xs font-bold ${tidak > 0 ? "text-destructive" : "text-muted-foreground"}`}>
+                        {tidak}
+                      </TableCell>
+                      <TableCell>
+                        {tidak > 0 ? (
+                          <Select value={l.alasan} onValueChange={(v) => update(l.key, { alasan: v })}>
+                            <SelectTrigger className="h-8 text-xs">
+                              <SelectValue placeholder="Pilih alasan..." />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {ALASAN_OPTIONS.map((o) => (
+                                <SelectItem key={o.value} value={o.value}>
+                                  {o.label}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        ) : (
+                          <span className="text-[10px] text-muted-foreground">-</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-center">
+                        <Checkbox
+                          checked={l.komplain}
+                          disabled={l.qty_kirim <= 0 || tidak > 0}
+                          onCheckedChange={(v) => update(l.key, { komplain: Boolean(v) })}
+                        />
+                      </TableCell>
+                      <TableCell>
+                        {l.komplain ? (
+                          <Input
+                            value={l.catatan_komplain}
+                            onChange={(e) => update(l.key, { catatan_komplain: e.target.value })}
+                            placeholder={tidak > 0 ? `${tidak} tidak sesuai: detail kondisi barang...` : "Keterangan komplain..."}
+                            className="h-8 text-xs"
+                          />
+                        ) : (
+                          <span className="text-[10px] text-muted-foreground">-</span>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })
               )}
             </TableBody>
           </Table>
         </div>
         <p className="mt-3 text-[11px] text-muted-foreground flex items-start gap-1.5">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500 mt-0.5" />
-          Hanya qty sesuai yang masuk stok konsinyasi. Selisih qty kirim - qty sesuai dicatat sebagai
-          komplain & retur ke supplier (revisi maks. 1x24 jam); kiriman pengganti diterima lewat GR baru.
+          Hanya qty sesuai yang masuk stok konsinyasi. Qty tidak sesuai jadi retur: barangnya diserahkan
+          ke supplier lewat Surat Retur (menu Retur Konsinyasi), dan qty-nya dikunci dari sisa PR sampai
+          supplier kirim ulang (baris biru &quot;Kirim ulang retur&quot; di GR berikutnya) atau returnya ditutup.
         </p>
       </Content>
 
@@ -313,7 +382,7 @@ function CreateConsignmentGrForm() {
                 Masuk stok: <span className="font-bold">{totalTerima}</span>
               </div>
               <div className="text-muted-foreground">
-                Komplain/retur: <span className="font-bold">{totalTolak}</span>
+                Tidak sesuai (retur): <span className="font-bold">{totalTolak}</span>
               </div>
             </div>
             <Button className="h-10 px-6 font-bold" onClick={handleSubmit} disabled={saving || !selectedPr}>

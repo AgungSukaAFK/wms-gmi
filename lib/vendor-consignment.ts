@@ -147,6 +147,207 @@ export async function fetchPrItemGrQty(
   return map;
 }
 
+// ============================================================
+// RETUR & KIRIM ULANG GR
+//
+// Per item GR: qty tidak sesuai = qty_kirim - qty_terima. Penyelesaiannya:
+//   kirim ulang  = jumlah qty_kirim item GR lain yang retur_of_item_id = item ini
+//   ditutup      = qty_ditutup (vendor tidak kirim ulang)
+//   outstanding  = tidak sesuai - kirim ulang - ditutup  (menunggu kirim ulang,
+//                  DIKUNCI dari sisa PR)
+//   diserahkan   = jumlah qty Surat Retur (serah fisik barang ke supplier).
+//                  Alasan "kurang" (barang memang tidak datang) & data lama
+//                  tanpa alasan tidak perlu diserahkan.
+// ============================================================
+
+export const ALASAN_TIDAK_SESUAI = ["rusak", "salah_part", "kurang", "lainnya"] as const;
+export type AlasanTidakSesuai = (typeof ALASAN_TIDAK_SESUAI)[number];
+
+export type ReturLinks = {
+  /** item retur -> item GR kirim ulang. */
+  childrenByParent: Map<number, { id: number; gr_id: number; gr_kode: string | null; qty_kirim: number; qty_terima: number }[]>;
+  /** item retur -> baris Surat Retur. */
+  serahByItem: Map<number, { retur_id: number; rt_kode: string | null; rt_tanggal: string | null; qty: number }[]>;
+};
+
+export type ReturState = {
+  qty_tidak_sesuai: number;
+  qty_kirim_ulang: number;
+  qty_ditutup: number;
+  qty_outstanding: number;
+  qty_diserahkan: number;
+  qty_perlu_serah: number;
+  /** Selesai = tidak ada yang menunggu kirim ulang maupun diserahkan. */
+  tuntas: boolean;
+};
+
+async function selectInChunks(
+  build: (ids: number[]) => any,
+  ids: number[],
+  size = 150,
+): Promise<any[]> {
+  const out: any[] = [];
+  for (let i = 0; i < ids.length; i += size) {
+    const { data, error } = await build(ids.slice(i, i + size));
+    if (error) throw new Error(error.message);
+    out.push(...(data || []));
+  }
+  return out;
+}
+
+/** Kirim ulang & Surat Retur untuk sekumpulan item GR. */
+export async function fetchReturLinks(supabase: any, itemIds: number[]): Promise<ReturLinks> {
+  const ids = Array.from(new Set(itemIds.filter(Boolean)));
+  const links: ReturLinks = { childrenByParent: new Map(), serahByItem: new Map() };
+  if (ids.length === 0) return links;
+  const [children, serah] = await Promise.all([
+    selectInChunks(
+      (chunk) =>
+        supabase
+          .from("vendor_consignment_gr_items")
+          .select("id, gr_id, retur_of_item_id, qty_kirim, qty_terima, vendor_consignment_gr(gr_kode)")
+          .in("retur_of_item_id", chunk),
+      ids,
+    ),
+    selectInChunks(
+      (chunk) =>
+        supabase
+          .from("vendor_consignment_retur_items")
+          .select("gr_item_id, qty, retur_id, vendor_consignment_retur(rt_kode, rt_tanggal)")
+          .in("gr_item_id", chunk),
+      ids,
+    ),
+  ]);
+  for (const c of children) {
+    const gr = Array.isArray(c.vendor_consignment_gr) ? c.vendor_consignment_gr[0] : c.vendor_consignment_gr;
+    const list = links.childrenByParent.get(c.retur_of_item_id) || [];
+    list.push({
+      id: c.id,
+      gr_id: c.gr_id,
+      gr_kode: gr?.gr_kode ?? null,
+      qty_kirim: Number(c.qty_kirim) || 0,
+      qty_terima: Number(c.qty_terima) || 0,
+    });
+    links.childrenByParent.set(c.retur_of_item_id, list);
+  }
+  for (const s of serah) {
+    const rt = Array.isArray(s.vendor_consignment_retur) ? s.vendor_consignment_retur[0] : s.vendor_consignment_retur;
+    const list = links.serahByItem.get(s.gr_item_id) || [];
+    list.push({
+      retur_id: s.retur_id,
+      rt_kode: rt?.rt_kode ?? null,
+      rt_tanggal: rt?.rt_tanggal ?? null,
+      qty: Number(s.qty) || 0,
+    });
+    links.serahByItem.set(s.gr_item_id, list);
+  }
+  return links;
+}
+
+export function needsPhysicalReturn(alasan: string | null | undefined) {
+  return Boolean(alasan) && alasan !== "kurang";
+}
+
+export function computeReturState(
+  item: { id: number; qty_kirim: number; qty_terima: number; qty_ditutup?: number | null; alasan_tidak_sesuai?: string | null },
+  links: ReturLinks,
+): ReturState {
+  const tidakSesuai = Math.max(0, (Number(item.qty_kirim) || 0) - (Number(item.qty_terima) || 0));
+  const kirimUlang = (links.childrenByParent.get(item.id) || []).reduce((a, c) => a + c.qty_kirim, 0);
+  const ditutup = Number(item.qty_ditutup) || 0;
+  const diserahkan = (links.serahByItem.get(item.id) || []).reduce((a, s) => a + s.qty, 0);
+  const outstanding = Math.max(0, tidakSesuai - kirimUlang - ditutup);
+  const perluSerah = needsPhysicalReturn(item.alasan_tidak_sesuai) ? Math.max(0, tidakSesuai - diserahkan) : 0;
+  return {
+    qty_tidak_sesuai: tidakSesuai,
+    qty_kirim_ulang: kirimUlang,
+    qty_ditutup: ditutup,
+    qty_outstanding: outstanding,
+    qty_diserahkan: diserahkan,
+    qty_perlu_serah: perluSerah,
+    tuntas: outstanding === 0 && perluSerah === 0,
+  };
+}
+
+/**
+ * Selaraskan resolution_status item retur (qty tidak sesuai > 0) dengan
+ * kondisi terbaru: 'open' selama masih menunggu kirim ulang / diserahkan,
+ * 'selesai' kalau sudah tuntas. Komplain catatan saja (qty tidak sesuai 0)
+ * tidak disentuh -- tetap ditutup manual.
+ */
+export async function syncReturStatus(supabase: any, itemIds: number[]) {
+  const ids = Array.from(new Set(itemIds.filter(Boolean)));
+  if (ids.length === 0) return;
+  const rows = await selectInChunks(
+    (chunk) =>
+      supabase
+        .from("vendor_consignment_gr_items")
+        .select("id, qty_kirim, qty_terima, qty_ditutup, alasan_tidak_sesuai, resolution_status")
+        .in("id", chunk),
+    ids,
+  );
+  const links = await fetchReturLinks(supabase, ids);
+  for (const r of rows) {
+    if (Number(r.qty_kirim) <= Number(r.qty_terima)) continue;
+    const next = computeReturState(r, links).tuntas ? "selesai" : "open";
+    if (r.resolution_status !== next) {
+      await supabase.from("vendor_consignment_gr_items").update({ resolution_status: next }).eq("id", r.id);
+    }
+  }
+}
+
+/**
+ * Ringkasan GR per item PR: qty_gr = total qty sesuai (masuk stok),
+ * qty_retur = retur yang masih menunggu kirim ulang (dikunci dari sisa PR).
+ * Opsi `override` dipakai untuk simulasi edit GR sebelum disimpan.
+ */
+export async function fetchPrItemGrSummary(
+  supabase: any,
+  prItemIds: number[],
+  override?: Map<number, { qty_kirim: number; qty_terima: number }>,
+): Promise<{
+  summary: Map<number, { qty_gr: number; qty_retur: number }>;
+  items: any[];
+  links: ReturLinks;
+}> {
+  const ids = Array.from(new Set(prItemIds.filter(Boolean)));
+  const summary = new Map<number, { qty_gr: number; qty_retur: number }>();
+  if (ids.length === 0) return { summary, items: [], links: { childrenByParent: new Map(), serahByItem: new Map() } };
+  const rows = await selectInChunks(
+    (chunk) =>
+      supabase
+        .from("vendor_consignment_gr_items")
+        .select(
+          "id, gr_id, pr_item_id, part_number, qty_kirim, qty_terima, qty_ditutup, alasan_tidak_sesuai, catatan_komplain, retur_of_item_id, vendor_consignment_gr(gr_kode, gr_tanggal)",
+        )
+        .in("pr_item_id", chunk),
+    ids,
+  );
+  const items = rows.map((r) => (override?.has(r.id) ? { ...r, ...override.get(r.id) } : r));
+  // Kirim ulang selalu item PR yang sama, jadi relasinya cukup dari baris ini.
+  const links: ReturLinks = { childrenByParent: new Map(), serahByItem: new Map() };
+  for (const r of items) {
+    if (!r.retur_of_item_id) continue;
+    const gr = Array.isArray(r.vendor_consignment_gr) ? r.vendor_consignment_gr[0] : r.vendor_consignment_gr;
+    const list = links.childrenByParent.get(r.retur_of_item_id) || [];
+    list.push({
+      id: r.id,
+      gr_id: r.gr_id,
+      gr_kode: gr?.gr_kode ?? null,
+      qty_kirim: Number(r.qty_kirim) || 0,
+      qty_terima: Number(r.qty_terima) || 0,
+    });
+    links.childrenByParent.set(r.retur_of_item_id, list);
+  }
+  for (const r of items) {
+    const cur = summary.get(r.pr_item_id) || { qty_gr: 0, qty_retur: 0 };
+    cur.qty_gr += Number(r.qty_terima) || 0;
+    cur.qty_retur += computeReturState(r, links).qty_outstanding;
+    summary.set(r.pr_item_id, cur);
+  }
+  return { summary, items, links };
+}
+
 export type FifoPoLine = {
   pr_item_id: number;
   pr_id: number;

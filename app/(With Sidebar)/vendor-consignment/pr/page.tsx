@@ -123,7 +123,7 @@ const getPrSortValue = (pr: any, key: string) => {
 
 const canCreateGr = (pr: any) =>
   ["approved", "completed"].includes(pr.pr_status) &&
-  (pr.pr_items || []).some((i: any) => i.sisa_gr > 0);
+  (pr.pr_items || []).some((i: any) => i.sisa_gr > 0 || (i.open_retur || []).length > 0);
 
 type PartLike = { part_number?: string | null; part_name?: string | null };
 
@@ -644,7 +644,14 @@ export default function ConsignmentPrPage() {
                     <TableCell className="text-right text-xs font-bold">
                       {i.qty} {i.satuan}
                     </TableCell>
-                    <TableCell className="text-right text-xs">{i.qty_gr}</TableCell>
+                    <TableCell className="text-right text-xs">
+                      {i.qty_gr}
+                      {i.qty_retur > 0 && (
+                        <span className="block text-[10px] text-blue-700 dark:text-blue-300">
+                          +{i.qty_retur} menunggu kirim ulang
+                        </span>
+                      )}
+                    </TableCell>
                     <TableCell className="text-right text-xs">{i.qty_po}</TableCell>
                   </TableRow>
                 ))}

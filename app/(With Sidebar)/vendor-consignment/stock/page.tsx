@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import { Loader2, Warehouse, History, ClipboardCheck } from "lucide-react";
+import { Loader2, Warehouse, History, ClipboardCheck, PlusCircle, ArrowRightLeft, SlidersHorizontal } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { createClient } from "@/lib/supabase/client";
 import { Content } from "@/components/content";
@@ -59,10 +59,14 @@ import {
 } from "@/components/ui/dialog";
 import { formatDateTime } from "@/lib/utils";
 import { VendorPicker, type VendorOption } from "@/components/vendor-consignment/vendor-picker";
+import { PartPicker, type PartOption } from "@/components/vendor-consignment/part-picker";
 import {
+  addConsignmentStockInitial,
   adjustConsignmentStock,
+  correctConsignmentStock,
   getConsignmentMovements,
   getConsignmentStockList,
+  moveConsignmentStock,
 } from "@/services/vendor-consignment-actions";
 
 const MOVE_LABEL: Record<string, { label: string; tone: string }> = {
@@ -75,6 +79,10 @@ const MOVE_LABEL: Record<string, { label: string; tone: string }> = {
   SPB_ROLLBACK: { label: "SPB Rollback", tone: "bg-muted text-foreground/80" },
   SPB_RETURN: { label: "Return SPB", tone: "bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300" },
   ADJUSTMENT: { label: "Stock Opname", tone: "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300" },
+  GR_EDIT: { label: "Edit GR", tone: "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300" },
+  KOREKSI: { label: "Koreksi Qty", tone: "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300" },
+  KOREKSI_PINDAH: { label: "Pindah Stok", tone: "bg-violet-100 text-violet-800 dark:bg-violet-900/40 dark:text-violet-300" },
+  SALDO_AWAL: { label: "Saldo Awal", tone: "bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300" },
 };
 
 // Harus sama dengan kolom yang dicari di `filtered`.
@@ -143,6 +151,67 @@ export default function ConsignmentStockPage() {
   const [opnameQty, setOpnameQty] = useState("");
   const [opnameNote, setOpnameNote] = useState("");
   const [opnameSaving, setOpnameSaving] = useState(false);
+
+  // Edit stok: koreksi qty (+/-), pindah gudang/vendor, saldo awal manual.
+  const [editMode, setEditMode] = useState<"koreksi" | "pindah" | "saldo" | null>(null);
+  const [editRow, setEditRow] = useState<any | null>(null);
+  const [editQty, setEditQty] = useState("");
+  const [editNote, setEditNote] = useState("");
+  const [editVendor, setEditVendor] = useState<VendorOption | null>(null);
+  const [editCabangId, setEditCabangId] = useState("");
+  const [editPart, setEditPart] = useState<PartOption | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+
+  const openEdit = (mode: "koreksi" | "pindah" | "saldo", row: any | null) => {
+    setEditMode(mode);
+    setEditRow(row);
+    setEditQty("");
+    setEditNote("");
+    setEditVendor(row?.vendors ? { id: row.vendor_id, vendor_name: row.vendors.vendor_name, vendor_no: row.vendors.vendor_no } : null);
+    setEditCabangId(row ? String(row.cabang_id) : "");
+    setEditPart(null);
+  };
+
+  const handleEdit = async () => {
+    if (!editMode) return;
+    const qty = Number(editQty);
+    setEditSaving(true);
+    let res: { error?: string | null } = {};
+    if (editMode === "koreksi") {
+      res = await correctConsignmentStock({
+        vendorId: editRow.vendor_id,
+        cabangId: editRow.cabang_id,
+        partId: editRow.part_id,
+        delta: qty,
+        catatan: editNote,
+      });
+    } else if (editMode === "pindah") {
+      res = await moveConsignmentStock({
+        vendorId: editRow.vendor_id,
+        cabangId: editRow.cabang_id,
+        partId: editRow.part_id,
+        toVendorId: editVendor?.id ?? 0,
+        toCabangId: Number(editCabangId),
+        qty,
+        catatan: editNote,
+      });
+    } else {
+      res = await addConsignmentStockInitial({
+        vendorId: editVendor?.id ?? 0,
+        cabangId: Number(editCabangId),
+        partId: editPart?.id ?? 0,
+        qty,
+        catatan: editNote,
+      });
+    }
+    setEditSaving(false);
+    if (res.error) return toast.error(res.error);
+    toast.success(
+      editMode === "koreksi" ? "Qty stok dikoreksi." : editMode === "pindah" ? "Stok dipindahkan." : "Saldo awal ditambahkan.",
+    );
+    setEditMode(null);
+    load();
+  };
 
   const load = async () => {
     setLoading(true);
@@ -314,16 +383,23 @@ export default function ConsignmentStockPage() {
   return (
     <>
       <Content>
-        <div className="flex items-center gap-3">
-          <div className="h-10 w-10 bg-primary rounded flex items-center justify-center shadow-sm text-primary-foreground">
-            <Warehouse className="h-5 w-5" />
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="h-10 w-10 bg-primary rounded flex items-center justify-center shadow-sm text-primary-foreground">
+              <Warehouse className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold text-foreground tracking-tight uppercase">Stok Konsinyasi</h1>
+              <p className="text-[10px] text-muted-foreground font-bold uppercase mt-1">
+                Barang titipan vendor di gudang GMI (terpisah dari stok GMI) · stock opname per 3 bulan
+              </p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-xl font-bold text-foreground tracking-tight uppercase">Stok Konsinyasi</h1>
-            <p className="text-[10px] text-muted-foreground font-bold uppercase mt-1">
-              Barang titipan vendor di gudang GMI (terpisah dari stok GMI) · stock opname per 3 bulan
-            </p>
-          </div>
+          {canManage && (
+            <Button className="h-9 gap-2 text-xs font-bold uppercase" onClick={() => openEdit("saldo", null)}>
+              <PlusCircle className="h-4 w-4" /> Tambah Stok Awal
+            </Button>
+          )}
         </div>
       </Content>
 
@@ -448,6 +524,16 @@ export default function ConsignmentStockPage() {
                           <ClipboardCheck className="mr-2 h-4 w-4" /> Stock Opname
                         </DropdownMenuItem>
                       )}
+                      {canManage && (
+                        <DropdownMenuItem onSelect={() => openEdit("koreksi", r)}>
+                          <SlidersHorizontal className="mr-2 h-4 w-4" /> Koreksi Qty
+                        </DropdownMenuItem>
+                      )}
+                      {canManage && r.qty > 0 && (
+                        <DropdownMenuItem onSelect={() => openEdit("pindah", r)}>
+                          <ArrowRightLeft className="mr-2 h-4 w-4" /> Pindah Gudang / Vendor
+                        </DropdownMenuItem>
+                      )}
                     </RowActionsMenu>
                   </TableCell>
                 </TableRow>
@@ -564,6 +650,81 @@ export default function ConsignmentStockPage() {
             </Button>
             <Button onClick={handleOpname} disabled={opnameSaving || opnameQty === ""}>
               {opnameSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : "Simpan"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={!!editMode} onOpenChange={(o) => !o && setEditMode(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {editMode === "koreksi" ? "Koreksi Qty Stok" : editMode === "pindah" ? "Pindah Gudang / Vendor" : "Tambah Stok Awal"}
+            </DialogTitle>
+            <DialogDescription>
+              {editRow
+                ? `${editRow.barang?.part_number} · ${editRow.vendors?.vendor_name} · ${editRow.cabang?.nama_cabang}. Qty saat ini: ${editRow.qty}.`
+                : "Input saldo stok titipan yang belum pernah di-GR (mis. migrasi data lama). Stok ini tidak punya PR, jadi tidak ikut alokasi FIFO PO Rekonsil."}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            {editMode === "saldo" && (
+              <div className="space-y-1.5">
+                <Label className="text-xs">Part</Label>
+                <PartPicker value={editPart} onChange={setEditPart} />
+              </div>
+            )}
+            {editMode !== "koreksi" && (
+              <>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">{editMode === "pindah" ? "Vendor tujuan" : "Vendor"}</Label>
+                  <VendorPicker value={editVendor} onChange={setEditVendor} />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">{editMode === "pindah" ? "Gudang tujuan" : "Gudang"}</Label>
+                  <Select value={editCabangId} onValueChange={setEditCabangId}>
+                    <SelectTrigger className="h-10 text-sm">
+                      <SelectValue placeholder="Pilih gudang..." />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {cabangs.map((c) => (
+                        <SelectItem key={c.id} value={String(c.id)}>
+                          {c.nama_cabang}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </>
+            )}
+            <div className="space-y-1.5">
+              <Label className="text-xs">
+                {editMode === "koreksi" ? "Qty koreksi (+ tambah / - kurang)" : "Qty"}
+              </Label>
+              <Input
+                type="number"
+                min={editMode === "koreksi" ? undefined : 1}
+                max={editMode === "pindah" ? editRow?.qty : undefined}
+                value={editQty}
+                onChange={(e) => setEditQty(e.target.value)}
+                placeholder={editMode === "koreksi" ? "mis. -2 atau 5" : ""}
+              />
+              {editMode === "koreksi" && editQty !== "" && editRow && (
+                <p className="text-[11px] text-muted-foreground">
+                  Qty jadi {Number(editRow.qty) + (Number(editQty) || 0)}
+                </p>
+              )}
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">Alasan / catatan</Label>
+              <Input value={editNote} onChange={(e) => setEditNote(e.target.value)} />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setEditMode(null)}>
+              Batal
+            </Button>
+            <Button onClick={handleEdit} disabled={editSaving || editQty === "" || !editNote.trim()}>
+              {editSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : "Simpan"}
             </Button>
           </DialogFooter>
         </DialogContent>

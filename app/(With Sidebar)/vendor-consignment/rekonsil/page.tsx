@@ -14,6 +14,7 @@ import {
   ShoppingCart,
   Receipt,
   MapPin,
+  Pencil,
 } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { createClient } from "@/lib/supabase/client";
@@ -310,6 +311,10 @@ export default function RekonsilPage() {
   };
 
   const today = toYmdLocal();
+
+  const canEditRk = (rk: any) =>
+    !rk.po_id &&
+    (rk.status === "draft" ? isMod || rk.created_by === userId : canReopen);
 
   const canDeleteRk = (rk: any) =>
     !rk.po_id && (isMod || (rk.status === "draft" && rk.created_by === userId));
@@ -616,6 +621,13 @@ export default function RekonsilPage() {
                           <Printer className="mr-2 h-4 w-4" /> Cetak BAST
                         </Link>
                       </DropdownMenuItem>
+                      {canEditRk(rk) && (
+                        <DropdownMenuItem asChild>
+                          <Link href={`/vendor-consignment/rekonsil/${rk.id}/edit`}>
+                            <Pencil className="mr-2 h-4 w-4" /> Edit
+                          </Link>
+                        </DropdownMenuItem>
+                      )}
                       {rk.status === "draft" && (
                         <DropdownMenuItem
                           onSelect={() => setConfirm({ kind: "finalize", rk })}

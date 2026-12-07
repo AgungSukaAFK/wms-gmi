@@ -217,6 +217,7 @@ export function buildNavGroups(profile: NavProfile): NavGroup[] {
       items: [
         { title: "PR Konsinyasi", url: "/vendor-consignment/pr", icon: FileSpreadsheet },
         { title: "GR Konsinyasi", url: "/vendor-consignment/gr", icon: PackageCheck },
+        { title: "Retur Konsinyasi", url: "/vendor-consignment/retur", icon: Undo2 },
         { title: "Stok Konsinyasi", url: "/vendor-consignment/stock", icon: Warehouse },
         { title: "Rekonsil & BAST", url: "/vendor-consignment/rekonsil", icon: Scale },
       ],
