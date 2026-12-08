@@ -1,6 +1,6 @@
 "use server";
 
-import { createClient } from "@/lib/supabase/server";
+import { createAdminClient, createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import bcrypt from "bcryptjs";
 
@@ -316,4 +316,130 @@ export async function verifySignaturePassword(
   }
 
   return { success: true };
+}
+
+// ============================================================
+// MODERATOR: Reset Password Signature (dari halaman /users)
+// ============================================================
+
+const MIN_SIGNATURE_PASSWORD_LENGTH = 4;
+
+/**
+ * Pastikan pemanggil adalah moderator, lalu kembalikan admin client
+ * (service role) — RLS user_signatures hanya mengizinkan pemilik.
+ */
+async function getModeratorAdminClient(): Promise<
+  | { adminClient: ReturnType<typeof createAdminClient>; callerId: string }
+  | { error: string }
+> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+  if (authError || !user) return { error: "Tidak terautentikasi." };
+
+  const { data: callerRoles } = await supabase
+    .from("user_roles")
+    .select("roles(name)")
+    .eq("user_id", user.id);
+  const roleNames = (
+    (callerRoles ?? []) as { roles: { name: string } | { name: string }[] | null }[]
+  ).flatMap((r) => (Array.isArray(r.roles) ? r.roles : r.roles ? [r.roles] : []))
+    .map((role) => role.name);
+  if (!roleNames.includes("moderator")) {
+    return {
+      error:
+        "Unauthorized: hanya moderator yang dapat reset password tanda tangan.",
+    };
+  }
+
+  try {
+    return { adminClient: createAdminClient(), callerId: user.id };
+  } catch {
+    return {
+      error:
+        "Admin client tidak tersedia. Pastikan SUPABASE_SERVICE_ROLE_KEY sudah dikonfigurasi.",
+    };
+  }
+}
+
+/**
+ * Daftar tanda tangan milik user tertentu (moderator only).
+ * password_hash sengaja tidak diambil.
+ */
+export async function getUserSignaturesForModerator(userId: string) {
+  const ctx = await getModeratorAdminClient();
+  if ("error" in ctx) return { data: [], error: ctx.error };
+
+  const { data, error } = await ctx.adminClient
+    .from("user_signatures")
+    .select("id, user_id, image_url, printed_name, label, is_hidden, created_at")
+    .eq("user_id", userId)
+    .order("created_at", { ascending: false });
+
+  if (error) return { data: [], error: error.message };
+
+  const { data: profile } = await ctx.adminClient
+    .from("profiles")
+    .select("signature_failed_attempts")
+    .eq("id", userId)
+    .maybeSingle();
+
+  return {
+    data: data || [],
+    failedAttempts: Number(profile?.signature_failed_attempts ?? 0),
+  };
+}
+
+/**
+ * Reset password signature milik user lain (moderator only).
+ * Bisa untuk satu/beberapa tanda tangan sekaligus. Counter percobaan
+ * salah (signature_failed_attempts) user tsb ikut di-nol-kan.
+ * Status is_active TIDAK diubah — kalau akun terkunci karena 5x salah,
+ * moderator tetap pakai aksi "Buka Akses".
+ */
+export async function resetSignaturePasswordByModerator(input: {
+  userId: string;
+  signatureIds: string[];
+  newPassword: string;
+}) {
+  const newPassword = input.newPassword ?? "";
+  if (newPassword.length < MIN_SIGNATURE_PASSWORD_LENGTH) {
+    return {
+      error: `Password tanda tangan minimal ${MIN_SIGNATURE_PASSWORD_LENGTH} karakter.`,
+    };
+  }
+  const signatureIds = Array.from(new Set(input.signatureIds ?? []));
+  if (!input.userId || signatureIds.length === 0) {
+    return { error: "Pilih minimal satu tanda tangan." };
+  }
+
+  const ctx = await getModeratorAdminClient();
+  if ("error" in ctx) return { error: ctx.error };
+
+  const passwordHash = await bcrypt.hash(newPassword, 10);
+
+  // Filter user_id juga, supaya id tanda tangan user lain tidak ikut terupdate.
+  const { data: updated, error } = await ctx.adminClient
+    .from("user_signatures")
+    .update({ password_hash: passwordHash })
+    .eq("user_id", input.userId)
+    .in("id", signatureIds)
+    .select("id");
+
+  if (error) return { error: error.message };
+  if (!updated || updated.length === 0) {
+    return { error: "Tanda tangan tidak ditemukan untuk user ini." };
+  }
+
+  const { error: profileError } = await ctx.adminClient
+    .from("profiles")
+    .update({ signature_failed_attempts: 0 })
+    .eq("id", input.userId);
+  if (profileError) {
+    console.error("Gagal reset signature_failed_attempts:", profileError);
+  }
+
+  return { success: true, count: updated.length };
 }

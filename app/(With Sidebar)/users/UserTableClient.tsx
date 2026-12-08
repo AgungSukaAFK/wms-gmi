@@ -64,6 +64,7 @@ import {
   Eye,
   EyeOff,
   UserPlus,
+  FileSignature,
 } from "lucide-react";
 import { toast } from "@/lib/toast";
 import {
@@ -75,6 +76,7 @@ import {
 } from "@/services/user-actions";
 import type { Role } from "@/type";
 import { useConfirmDialog } from "@/components/confirm-dialog";
+import { ResetSignaturePasswordDialog } from "@/components/users/reset-signature-password-dialog";
 
 interface UserProfile {
   id: string;
@@ -164,6 +166,8 @@ export default function UserTableClient({
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
+
+  const [resetSignatureUser, setResetSignatureUser] = useState<UserProfile | null>(null);
 
   // Create new account
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
@@ -667,6 +671,11 @@ export default function UserTableClient({
                         >
                           <KeyRound className="mr-2 h-4 w-4" /> Reset Password
                         </DropdownMenuItem>
+                        <DropdownMenuItem
+                          onSelect={() => setResetSignatureUser(user)}
+                        >
+                          <FileSignature className="mr-2 h-4 w-4" /> Reset Password Tanda Tangan
+                        </DropdownMenuItem>
                         <DropdownMenuItem onSelect={() => handleToggleStatus(user)}>
                           {user.is_active ? (
                             <>
@@ -1015,6 +1024,12 @@ export default function UserTableClient({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <ResetSignaturePasswordDialog
+        user={resetSignatureUser}
+        onOpenChange={(open) => {
+          if (!open) setResetSignatureUser(null);
+        }}
+      />
     </>
   );
 }
