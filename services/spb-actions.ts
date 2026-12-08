@@ -4,8 +4,6 @@ import { createClient } from "@/lib/supabase/server";
 import {
   isSpbBaseStatus,
   isSpbCompletingStatus,
-  type SpbBaseStatus,
-  type SpbCompletingStatus,
 } from "@/lib/spb-status";
 import { revalidatePath } from "next/cache";
 import {
@@ -17,6 +15,11 @@ import {
 } from "@/lib/spb-posting";
 import { findSpbRekonsil } from "@/lib/vendor-consignment";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import {
+  applySpbReportFilters,
+  parseSpbReportSort,
+  type SpbReportQueryParams,
+} from "@/lib/spb-report-query";
 
 type SpbItemPayload = {
   part_id: number;
@@ -1942,86 +1945,19 @@ export async function rejectReturnSpb(id: number, reason: string) {
   return rejectStockOutDocument("return_spb", id, reason);
 }
 
-const SPB_REPORT_SORT_COLUMNS: Record<string, string> = {
-  spb_tanggal: "spb_tanggal",
-  spb_no: "spb_no",
-  spb_status: "spb_status",
-  spb_base_status: "spb_base_status",
-  spb_completing_status: "spb_completing_status",
-  po_no: "po_no",
-  do_no: "do_no",
-  invoice_no: "invoice_no",
-};
-
-// Whitelist kolom v_spb_report yang boleh difilter per kolom dari halaman
-// Report SPB. Nama kolom dari client tidak pernah dipakai langsung tanpa
-// lolos daftar ini.
-const SPB_REPORT_TEXT_FILTER_COLUMNS = [
-  "spb_no",
-  "dtl_spb_part_number",
-  "dtl_spb_part_name",
-  "dtl_spb_part_satuan",
-  "spb_kode_unit",
-  "spb_tipe_unit",
-  "spb_brand",
-  "spb_problem_remark",
-  "spb_section",
-  "spb_pic_gmi",
-  "spb_pic_ppa",
-  "spb_no_wo",
-  "spb_status",
-  "po_no",
-  "so_no",
-  "do_no",
-  "invoice_no",
-] as const;
-
-const SPB_REPORT_DATE_FILTER_COLUMNS = [
-  "spb_tanggal",
-  "spb_created_at",
-  "po_created_at",
-  "do_created_at",
-  "invoice_date",
-  "invoice_email_date",
-] as const;
-
-const SPB_REPORT_NUMBER_FILTER_COLUMNS = ["dtl_spb_qty", "spb_hm"] as const;
-
-export type SpbReportFilters = {
-  text?: Partial<Record<(typeof SPB_REPORT_TEXT_FILTER_COLUMNS)[number], string>>;
-  /** `from` inklusif, `to` eksklusif — keduanya ISO timestamp dari client. */
-  dates?: Partial<
-    Record<
-      (typeof SPB_REPORT_DATE_FILTER_COLUMNS)[number],
-      { from?: string; to?: string }
-    >
-  >;
-  numbers?: Partial<
-    Record<
-      (typeof SPB_REPORT_NUMBER_FILTER_COLUMNS)[number],
-      { min?: number; max?: number }
-    >
-  >;
-  paymentStatus?: "all" | "paid" | "unpaid";
-  baseStatus?: SpbBaseStatus;
-  completingStatus?: SpbCompletingStatus;
-};
+export type { SpbReportFilters } from "@/lib/spb-report-query";
 
 function escapeIlike(value: string) {
   return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
-export async function getSpbReport(params?: {
-  search?: string;
-  status?: "all" | "no_po" | "no_do" | "no_invoice";
-  startDate?: string;
-  endDate?: string;
-  cabangIds?: number[];
-  filters?: SpbReportFilters;
-  page?: number;
-  limit?: number;
-  sort?: string;
-}) {
+export async function getSpbReport(
+  params?: SpbReportQueryParams & {
+    page?: number;
+    limit?: number;
+    sort?: string;
+  },
+) {
   const supabase = await createClient();
   const page = params?.page ?? 1;
   const limit = params?.limit ?? 50;
@@ -2029,81 +1965,12 @@ export async function getSpbReport(params?: {
 
   let query = supabase.from("v_spb_report").select("*", { count: "exact" });
 
-  const [sortKeyRaw, sortDirRaw] = (params?.sort || "").split(/_(asc|desc)$/);
-  const sortColumn = SPB_REPORT_SORT_COLUMNS[sortKeyRaw];
-  if (sortColumn) {
-    query = query.order(sortColumn, { ascending: sortDirRaw === "asc" });
-  } else {
-    query = query.order("spb_created_at", { ascending: false });
-  }
+  const sort = parseSpbReportSort(params?.sort);
+  query = query.order(sort.column, { ascending: sort.ascending });
   // Tiebreaker: banyak baris (barang SPB / SPB import) punya tanggal kembar.
   query = query.order("spb_id", { ascending: false }).order("spb_dtl_id", { ascending: true });
 
-  if (params?.search) {
-    query = query.or(
-      `spb_no.ilike.${orIlikePattern(params.search)},dtl_spb_part_number.ilike.${orIlikePattern(params.search)},dtl_spb_part_name.ilike.${orIlikePattern(params.search)},po_no.ilike.${orIlikePattern(params.search)},do_no.ilike.${orIlikePattern(params.search)},invoice_no.ilike.${orIlikePattern(params.search)}`,
-    );
-  }
-
-  if (params?.startDate) {
-    query = query.gte("spb_tanggal", params.startDate);
-  }
-  if (params?.endDate) {
-    query = query.lte("spb_tanggal", params.endDate);
-  }
-
-  if (params?.status === "no_po") {
-    query = query.is("po_no", null);
-  }
-  if (params?.status === "no_do") {
-    query = query.not("po_no", "is", null).is("do_no", null);
-  }
-  if (params?.status === "no_invoice") {
-    query = query.not("do_no", "is", null).is("invoice_no", null);
-  }
-
-  // Kolom spb_cabang_id datang dari migration 20261001100000; filter ini cuma
-  // dipasang kalau user memilih lokasi, jadi report tetap jalan sebelum
-  // migration-nya dijalankan.
-  if (params?.cabangIds?.length) {
-    query = query.in("spb_cabang_id", params.cabangIds);
-  }
-
-  const filters = params?.filters;
-  if (filters) {
-    for (const column of SPB_REPORT_TEXT_FILTER_COLUMNS) {
-      const value = filters.text?.[column]?.trim();
-      if (value) query = query.ilike(column, `%${escapeIlike(value)}%`);
-    }
-    for (const column of SPB_REPORT_DATE_FILTER_COLUMNS) {
-      const range = filters.dates?.[column];
-      if (range?.from) query = query.gte(column, range.from);
-      if (range?.to) query = query.lt(column, range.to);
-    }
-    for (const column of SPB_REPORT_NUMBER_FILTER_COLUMNS) {
-      const range = filters.numbers?.[column];
-      if (typeof range?.min === "number" && Number.isFinite(range.min)) {
-        query = query.gte(column, range.min);
-      }
-      if (typeof range?.max === "number" && Number.isFinite(range.max)) {
-        query = query.lte(column, range.max);
-      }
-    }
-    // Status payment cuma bermakna untuk baris yang sudah punya invoice.
-    if (filters.paymentStatus === "paid" || filters.paymentStatus === "unpaid") {
-      query = query
-        .not("invoice_no", "is", null)
-        .eq("invoice_payment_status", filters.paymentStatus);
-    }
-    // Kolom status turunan dari migration 20261111100000; filter cuma
-    // dipasang kalau dipilih user (report tetap jalan sebelum migration).
-    if (isSpbBaseStatus(filters.baseStatus)) {
-      query = query.eq("spb_base_status", filters.baseStatus);
-    }
-    if (isSpbCompletingStatus(filters.completingStatus)) {
-      query = query.eq("spb_completing_status", filters.completingStatus);
-    }
-  }
+  query = applySpbReportFilters(query, params);
 
   const { data, error, count } = await query.range(from, from + limit - 1);
   if (error) return { data: [], count: 0, error: error.message };

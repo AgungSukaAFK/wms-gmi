@@ -1,10 +1,9 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
-  Download,
   FileBox,
   MapPin,
   Search,
@@ -56,6 +55,18 @@ import {
 } from "@/lib/excel-styled";
 import { formatDate, toYmdLocal, ymdToLocalStartIso } from "@/lib/utils";
 import { createClient } from "@/lib/supabase/client";
+import {
+  ExportCancelledError,
+  fetchSpbReportForExport,
+} from "@/lib/spb-report-export";
+import {
+  ExcelDownloadMenu,
+  type ExcelDownloadMode,
+} from "@/components/excel-download-menu";
+import {
+  ExportProgressDialog,
+  type ExportProgressState,
+} from "@/components/export-progress-dialog";
 import {
   SPB_BASE_STATUSES,
   SPB_COMPLETING_STATUSES,
@@ -333,7 +344,9 @@ export default function SpbReportPage() {
   const [loading, setLoading] = useState(true);
   const [rows, setRows] = useState<SpbReportRow[]>([]);
   const [total, setTotal] = useState(0);
-  const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] =
+    useState<ExportProgressState | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const [canEditPayment, setCanEditPayment] = useState(false);
   const [updatingInvoiceId, setUpdatingInvoiceId] = useState<
     number | string | null
@@ -496,53 +509,119 @@ export default function SpbReportPage() {
     setPage(1);
   };
 
-  const exportExcel = async () => {
-    setExporting(true);
-    try {
-      const first = await getSpbReport({
-        search: debouncedSearch || undefined,
-        status,
-        cabangIds,
-      filters: filterPayload,
-        page: 1,
-        limit: 1,
-      });
-
-      if (first.error) {
-        toast.error(first.error);
-        return;
+  /** Ringkasan filter aktif untuk baris info di bawah judul file Excel. */
+  const describeActiveFilters = () => {
+    const parts: string[] = [];
+    if (search.trim()) parts.push(`Cari "${search.trim()}"`);
+    if (status !== "all") {
+      parts.push(
+        { no_po: "Belum PO", no_do: "Belum DO", no_invoice: "Belum Invoice" }[
+          status
+        ],
+      );
+    }
+    if (locationFilters.length) {
+      const names = locationFilters.map(
+        (id) =>
+          availableCabang.find((c) => String(c.id) === id)?.nama_cabang || id,
+      );
+      parts.push(`Lokasi: ${names.join(", ")}`);
+    }
+    for (const group of FILTER_GROUPS) {
+      for (const field of group.fields) {
+        if (field.kind === "text") {
+          const v = filterValues[field.column]?.trim();
+          if (v) parts.push(`${field.label}: ${v}`);
+        } else if (field.kind === "date" || field.kind === "number") {
+          const [a, b] =
+            field.kind === "date"
+              ? [
+                  filterValues[`${field.column}__from`],
+                  filterValues[`${field.column}__to`],
+                ]
+              : [
+                  filterValues[`${field.column}__min`],
+                  filterValues[`${field.column}__max`],
+                ];
+          const fmt = (v?: string) =>
+            field.kind === "date" && v ? formatDate(v) : v;
+          if (a || b) parts.push(`${field.label}: ${fmt(a) || "…"} – ${fmt(b) || "…"}`);
+        } else if (field.kind === "select") {
+          const v = filterValues[field.key];
+          if (v) parts.push(`${field.label}: ${v}`);
+        } else if (filterValues.payment_status) {
+          parts.push(
+            `${field.label}: ${PAYMENT_STATUS_LABEL[filterValues.payment_status] || filterValues.payment_status}`,
+          );
+        }
       }
+    }
+    return parts.length ? `Filter: ${parts.join("; ")}` : undefined;
+  };
 
-      const totalRows = first.count || 0;
-      if (!totalRows) {
-        toast.error("Data report kosong.");
-        return;
-      }
+  const fetchAllCount = async () => {
+    const { count, error } = await supabase
+      .from("v_spb_report")
+      .select("spb_id", { count: "exact", head: true });
+    if (error) throw new Error(error.message);
+    return count || 0;
+  };
 
-      const allRows: SpbReportRow[] = [];
-      const pageSize = 1000;
-      for (
-        let pageIndex = 1;
-        (pageIndex - 1) * pageSize < totalRows;
-        pageIndex += 1
-      ) {
-        const res = await getSpbReport({
-          search: debouncedSearch || undefined,
+  const cancelExport = () => {
+    exportAbortRef.current?.abort();
+  };
+
+  const exportExcel = async (mode: ExcelDownloadMode) => {
+    if (exportAbortRef.current) return;
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    const startedAt = Date.now();
+    let fetchStartedAt: number | undefined;
+    setExportProgress({ phase: "counting", loaded: 0, total: 0, startedAt });
+
+    // Pakai nilai filter terbaru (bukan versi debounce) supaya isi file
+    // sama persis dengan yang sedang terlihat di panel filter.
+    const filtered = mode === "filtered";
+    const params = filtered
+      ? {
+          search: search.trim() || undefined,
           status,
           cabangIds,
-      filters: filterPayload,
-          page: pageIndex,
-          limit: pageSize,
-        });
-
-        if (res.error) {
-          toast.error(res.error);
-          return;
+          filters: buildFilterPayload(filterValues),
+          sort,
         }
+      : { sort };
 
-        allRows.push(...((res.data || []) as SpbReportRow[]));
-        if ((res.data || []).length < pageSize) break;
+    try {
+      const allRows = (await fetchSpbReportForExport(supabase, params, {
+        signal: controller.signal,
+        onProgress: (p) => {
+          if (p.phase === "fetching" && fetchStartedAt === undefined) {
+            fetchStartedAt = Date.now();
+          }
+          setExportProgress({ ...p, startedAt, fetchStartedAt });
+        },
+      })) as SpbReportRow[];
+
+      if (!allRows.length) {
+        toast.error(
+          filtered
+            ? "Tidak ada data yang cocok dengan filter."
+            : "Data report kosong.",
+        );
+        return;
       }
+
+      setExportProgress({
+        phase: "building",
+        loaded: allRows.length,
+        total: allRows.length,
+        startedAt,
+        fetchStartedAt,
+      });
+      // Beri waktu browser menggambar tahap "Menyusun file" sebelum exceljs
+      // memakai thread utama.
+      await new Promise((resolve) => setTimeout(resolve, 50));
 
       const data = allRows.map((row) => ({
         "TGL SPB": row.spb_tanggal || null,
@@ -580,11 +659,18 @@ export default function SpbReportPage() {
       }));
 
       const { amber, green, red, gray, blue, indigo } = CELL_COLORS;
-      await downloadStyledExcel(`REPORT_SPB_${toYmdLocal(new Date())}.xlsx`, [
+      const fileSuffix = filtered ? "_FILTER" : "";
+      await downloadStyledExcel(
+        `REPORT_SPB_${toYmdLocal(new Date())}${fileSuffix}.xlsx`,
+        [
         {
           name: "Report SPB",
           title: "REPORT SPB",
-          subtitle: exportSubtitle({ scope: "filtered", count: data.length }),
+          subtitle: exportSubtitle({
+            scope: filtered ? "filtered" : "all",
+            count: data.length,
+            extra: filtered ? describeActiveFilters() : undefined,
+          }),
           freezeCols: 2,
           columns: [
             { header: "TGL SPB", width: 13, type: "date" },
@@ -649,12 +735,20 @@ export default function SpbReportPage() {
           ],
           rows: data,
         },
-      ]);
-      toast.success(`Export Excel berhasil (${allRows.length} baris).`);
+        ],
+      );
+      toast.success(
+        `Export Excel berhasil (${allRows.length.toLocaleString("id-ID")} baris, ${Math.max(1, Math.round((Date.now() - startedAt) / 1000))} dtk).`,
+      );
     } catch (err: any) {
-      toast.error(`Gagal export Excel: ${err?.message || err}`);
+      if (err instanceof ExportCancelledError || controller.signal.aborted) {
+        toast.info("Export dibatalkan.");
+      } else {
+        toast.error(`Gagal export Excel: ${err?.message || err}`);
+      }
     } finally {
-      setExporting(false);
+      exportAbortRef.current = null;
+      setExportProgress(null);
     }
   };
 
@@ -862,14 +956,14 @@ export default function SpbReportPage() {
               </p>
             </div>
           </div>
-          <Button
-            onClick={exportExcel}
-            disabled={loading || exporting}
-            className="h-9 shrink-0 gap-2 rounded-md px-4 text-xs font-bold uppercase shadow-sm"
-          >
-            <Download className="h-4 w-4" />
-            {exporting ? "Mengekspor..." : "Export Excel"}
-          </Button>
+          <ExcelDownloadMenu
+            itemLabel="baris"
+            filteredCount={total}
+            fetchAllCount={fetchAllCount}
+            onDownload={exportExcel}
+            isExporting={exportProgress !== null}
+            className="w-full shrink-0 md:w-auto"
+          />
         </div>
       </Content>
 
@@ -1052,6 +1146,12 @@ export default function SpbReportPage() {
           className="mt-6"
         />
       </Content>
+
+      <ExportProgressDialog
+        title="Export Report SPB"
+        progress={exportProgress}
+        onCancel={cancelExport}
+      />
     </>
   );
 }
