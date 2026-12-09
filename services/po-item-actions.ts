@@ -355,10 +355,18 @@ export async function restorePoItem(poItemId: number, qty: number, reason: strin
 
   // Qty batal sudah dikembalikan ke PR / SO sumber -- pastikan belum dipakai
   // PO lain. qty PO ini saat ini sudah ikut terhitung di "sudah di-PO".
+  //
+  // PR bisa berisi barang yang sama di beberapa baris (PN dobel), sementara
+  // satu item PO hanya ter-link ke satu baris PR. Kalau sisa baris PR utama
+  // kurang, kelebihannya diambil dari baris kembar (PR & barang sama) yang
+  // masih punya sisa, dan dibuat sebagai baris PO baru yang ter-link ke baris
+  // itu -- supaya hitungan "sudah di-PO" per baris PR tetap benar.
+  let restoreOnItem = restoreQty;
+  const splits: { pr_item_id: number; mr_id: number | null; qty: number }[] = [];
   if (item.pr_item_id) {
     const { data: prItem } = await supabase
       .from("pr_items")
-      .select("id, qty, status")
+      .select("id, pr_id, part_id, part_number, qty, status")
       .eq("id", item.pr_item_id)
       .maybeSingle();
     if (prItem) {
@@ -368,9 +376,51 @@ export async function restorePoItem(poItemId: number, qty: number, reason: strin
       const converted = await fetchPrItemConvertedQty(supabase, [prItem.id]);
       const sisa = Math.max(0, num(prItem.qty) - (converted.get(prItem.id) || 0));
       if (restoreQty > sisa) {
-        return {
-          error: `Sisa PR untuk ${item.part_number} tinggal ${sisa} (sebagian sudah di-PO ulang di PO lain). Pulihkan maksimal ${sisa}.`,
-        };
+        restoreOnItem = sisa;
+        let need = restoreQty - sisa;
+
+        const { data: siblingRows } = await supabase
+          .from("pr_items")
+          .select("id, mr_id, part_id, part_number, qty, status")
+          .eq("pr_id", prItem.pr_id)
+          .neq("id", prItem.id)
+          .order("id");
+        const samePart = (r: any) =>
+          prItem.part_id && r.part_id
+            ? Number(r.part_id) === Number(prItem.part_id)
+            : String(r.part_number || "").trim().toUpperCase() ===
+              String(prItem.part_number || "").trim().toUpperCase();
+        // Baris kembar yang sudah punya item di PO ini dilewati (satu baris
+        // PR hanya boleh muncul sekali per PO).
+        const { data: usedHere } = await supabase
+          .from("po_items")
+          .select("pr_item_id")
+          .eq("po_id", po.id)
+          .not("pr_item_id", "is", null);
+        const usedIds = new Set((usedHere || []).map((r: any) => Number(r.pr_item_id)));
+        const siblings = (siblingRows || []).filter(
+          (r: any) => samePart(r) && !isPrItemRejected(r) && !usedIds.has(Number(r.id)),
+        );
+        const sibConverted = await fetchPrItemConvertedQty(
+          supabase,
+          siblings.map((r: any) => r.id),
+        );
+        let poolSisa = sisa;
+        for (const r of siblings) {
+          const rSisa = Math.max(0, num(r.qty) - (sibConverted.get(r.id) || 0));
+          poolSisa += rSisa;
+          if (need <= 0 || rSisa <= 0) continue;
+          const take = Math.min(need, rSisa);
+          splits.push({ pr_item_id: Number(r.id), mr_id: r.mr_id ?? null, qty: take });
+          need -= take;
+        }
+        if (need > 0) {
+          return {
+            error: `Sisa PR untuk ${item.part_number} tinggal ${poolSisa}${
+              siblings.length > 0 ? " (termasuk baris PR dengan PN yang sama)" : ""
+            } — sebagian sudah di-PO ulang di PO lain. Pulihkan maksimal ${poolSisa}.`,
+          };
+        }
       }
     }
   }
@@ -397,11 +447,15 @@ export async function restorePoItem(poItemId: number, qty: number, reason: strin
     .eq("po_id", po.id);
   const snapshotBefore = buildPoRevisionSnapshot(po, flattenPoItems(beforeRows || []));
 
+  // Baris asal dibaca SEBELUM diubah: sumber salinan pecahan + rollback.
+  const { data: src } = await supabase.from("po_items").select("*").eq("id", poItemId).single();
+  if (!src) return { error: "Item PO tidak ditemukan." };
+
   const newCancelled = oldCancelled - restoreQty;
   const { data: claimed, error: updErr } = await supabase
     .from("po_items")
     .update({
-      qty: oldQty + restoreQty,
+      qty: oldQty + restoreOnItem,
       qty_cancelled: newCancelled,
       ...(newCancelled === 0
         ? { cancel_reason: null, cancelled_by: null, cancelled_by_nama: null, cancelled_at: null }
@@ -414,6 +468,54 @@ export async function restorePoItem(poItemId: number, qty: number, reason: strin
   if (updErr) return { error: updErr.message };
   if (!claimed || claimed.length === 0) {
     return { error: "Item ini baru saja berubah (ada penerimaan / edit lain). Muat ulang halaman." };
+  }
+
+  // Pecahan untuk baris PR kembar: salinan item asal (harga, vendor, pajak).
+  if (splits.length > 0) {
+    const { error: insErr } = await supabase.from("po_items").insert(
+      splits.map((sp) => ({
+        po_id: po.id,
+        mr_id: sp.mr_id,
+        pr_item_id: sp.pr_item_id,
+        part_id: src.part_id,
+        part_number: src.part_number,
+        part_name: src.part_name,
+        satuan: src.satuan,
+        qty: sp.qty,
+        qty_received: 0,
+        harga: src.harga,
+        vendor_id: src.vendor_id,
+        so_item_id: src.so_item_id ?? null,
+        item_ppn_rate: src.item_ppn_rate,
+        item_pph_type: src.item_pph_type,
+        item_pph_rate: src.item_pph_rate,
+        ...(src.ost_pr_ref !== undefined
+          ? {
+              ost_pr_ref: src.ost_pr_ref,
+              ost_proyek_ref: src.ost_proyek_ref,
+              ost_keterangan: src.ost_keterangan,
+            }
+          : {}),
+        item_detail_status: src.item_detail_status,
+        item_estimasi: src.item_estimasi,
+        item_status_note: src.item_status_note,
+      })),
+    );
+    if (insErr) {
+      // Kembalikan item asal supaya qty batal tidak hilang.
+      await supabase
+        .from("po_items")
+        .update({
+          qty: oldQty,
+          qty_cancelled: oldCancelled,
+          cancel_reason: src.cancel_reason ?? null,
+          cancelled_by: src.cancelled_by ?? null,
+          cancelled_by_nama: src.cancelled_by_nama ?? null,
+          cancelled_at: src.cancelled_at ?? null,
+        })
+        .eq("id", poItemId);
+      return { error: `Gagal membuat baris PO untuk PR kembar: ${insErr.message}` };
+    }
   }
 
   // PO tetap CLOSED selama masih ada item lain yang dibatalkan.
@@ -447,7 +549,12 @@ export async function restorePoItem(poItemId: number, qty: number, reason: strin
   const snapshotAfter = buildPoRevisionSnapshot(afterPo || po, flattenPoItems(afterRows || []));
   const changes = diffPoRevision(snapshotBefore, snapshotAfter);
   const finalStatus = afterPo?.po_status || nextStatus;
-  const summary = `item ${item.part_number} dipulihkan ${restoreQty} ${item.satuan}; PO menjadi ${String(finalStatus).toUpperCase()}`;
+  const splitQty = splits.reduce((a, sp) => a + sp.qty, 0);
+  const summary = `item ${item.part_number} dipulihkan ${restoreQty} ${item.satuan}${
+    splitQty > 0
+      ? ` (${splitQty} dipindah ke ${splits.length} baris baru untuk baris PR dengan PN yang sama)`
+      : ""
+  }; PO menjadi ${String(finalStatus).toUpperCase()}`;
 
   const [{ error: revErr }, { error: logErr }] = await Promise.all([
     supabase.from("po_revisions").insert({
@@ -470,9 +577,10 @@ export async function restorePoItem(poItemId: number, qty: number, reason: strin
       action: "restore",
       detail: {
         qty_before: oldQty,
-        qty_after: oldQty + restoreQty,
+        qty_after: oldQty + restoreOnItem,
         qty_restored: restoreQty,
         qty_cancelled_after: newCancelled,
+        split_to_pr_items: splits,
       },
       note,
       changed_by: actor.id,
