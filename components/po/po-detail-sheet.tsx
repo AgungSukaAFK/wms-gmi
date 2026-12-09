@@ -77,6 +77,7 @@ import {
   poItemSystemStatus,
 } from "@/lib/po-item-status";
 import { poSoRefs } from "@/lib/so-reguler";
+import { isNonPrPoItem, poHasNonPrItems } from "@/lib/po-non-pr";
 
 const STATUS_LABELS = PO_STATUS_LABELS;
 
@@ -190,7 +191,7 @@ export function PODetailSheet({
       const { data: items } = await supabase
         .from("po_items")
         .select(
-          "id, part_id, part_number, part_name, satuan, qty, harga, vendor_id, qty_received, qty_cancelled, cancel_reason, item_detail_status, item_estimasi, mr_id, pr_item_id, item_ppn_rate, item_pph_type, item_pph_rate, vendors(vendor_name)",
+          "id, part_id, part_number, part_name, satuan, qty, harga, vendor_id, qty_received, qty_cancelled, cancel_reason, item_detail_status, item_estimasi, mr_id, pr_item_id, so_item_id, item_ppn_rate, item_pph_type, item_pph_rate, vendors(vendor_name)",
         )
         .eq("po_id", poId!)
         .order("vendor_id", { nullsFirst: false });
@@ -535,6 +536,17 @@ export function PODetailSheet({
                       <FileText className="h-3 w-3" />↑{" "}
                       {po?.po_jenis === "non_pr"
                         ? `NON-PR${po.po_pr_referensi ? ` · ${po.po_pr_referensi}` : ""}`
+                        : po?.po_jenis === "campuran"
+                        ? [
+                            "CAMPURAN",
+                            linkedPrs.map((pr) => pr.pr_kode).join(", "),
+                            poSoRefs(po).length > 0
+                              ? `SO ${poSoRefs(po).map((so) => so.so_kode).join(", ")}`
+                              : "",
+                            po.po_pr_referensi ? `Non-PR ${po.po_pr_referensi}` : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
                         : po?.po_jenis === "so"
                         ? `SO ${poSoRefs(po).map((so) => so.so_kode).join(", ") || "-"}`
                         : linkedPrs.length > 0
@@ -570,7 +582,8 @@ export function PODetailSheet({
 
               {/* Body */}
               <div className="flex-1 overflow-y-auto p-6 space-y-8">
-                {po?.po_jenis === "non_pr" && (
+                {poHasNonPrItems(po) &&
+                  poItems.some((i: any) => isNonPrPoItem(po, i)) && (
                   <div className="space-y-3">
                     <div className="flex items-center gap-2">
                       <div className="h-4 w-1 bg-primary rounded-full" />
@@ -582,7 +595,7 @@ export function PODetailSheet({
                       poId={po.id}
                       poStatus={po.po_status}
                       prReferensi={po.po_pr_referensi}
-                      items={poItems}
+                      items={poItems.filter((i: any) => isNonPrPoItem(po, i))}
                       canLink={canViewPrice || isModerator}
                       isModerator={isModerator}
                       compact

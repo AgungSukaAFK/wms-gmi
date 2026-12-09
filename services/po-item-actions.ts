@@ -626,7 +626,7 @@ export async function restorePoItem(poItemId: number, qty: number, reason: strin
   // PO Non-PR: link manual ke PR tidak dipulihkan otomatis (qty_pr diisi
   // manual dalam satuan PR, dan link hanya bisa dihapus/ditambah moderator).
   const warnings: string[] = [];
-  if (po.po_jenis === "non_pr") {
+  if (po.po_jenis === "non_pr" || po.po_jenis === "campuran") {
     warnings.push(
       "PO Non-PR: periksa lagi link ke PR di panel Non-PR, qty link tidak dipulihkan otomatis.",
     );

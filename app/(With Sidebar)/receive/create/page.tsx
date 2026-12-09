@@ -60,9 +60,12 @@ import Link from "next/link";
 import { DatePickerString } from "@/components/date-picker-string";
 import { toYmdLocal } from "@/lib/utils";
 import {
+  isCampuranPo,
   isNonPrPo,
   isSoPo,
   NON_PR_RECEIVE_CABANG_MISSING_MESSAGE,
+  poHasNonPrItems,
+  poItemReceiveLock,
   resolveNonPrReceiveCabang,
 } from "@/lib/po-non-pr";
 
@@ -82,6 +85,9 @@ interface ReceiveItem {
   vendor_name: string | null;
   qty_receive: number; // how many to receive in this RI
   cabang_penerima_id: number | null; // gudang tujuan fisik barang ini mendarat
+  // Gudang dikunci per item: item SO -> gudang penerima PO, item Non-PR ->
+  // GMI-JAKARTA (PO campuran bisa berisi keduanya + item PR yang bebas).
+  cabang_locked: boolean;
 }
 
 export default function CreateReceivePage() {
@@ -262,34 +268,27 @@ export default function CreateReceivePage() {
     setSelectedPo(po);
     setPoPopoverOpen(false);
 
-    // PO Non-PR: barang wajib mendarat di GMI-JAKARTA (dikunci), lalu
-    // dikonversi lewat Job Costing -- bukan dibagi ke gudang MR.
-    let lockedCabangId: number | null = null;
-    if (isNonPrPo(po)) {
+    // Gudang dikunci per item (lihat poItemReceiveLock):
+    // - item Non-PR: wajib mendarat di GMI-JAKARTA, lalu dikonversi lewat
+    //   Job Costing -- bukan dibagi ke gudang MR;
+    // - item SO: mendarat di gudang penerima PO, dari sana dikirim ke
+    //   customer lewat DO Reguler.
+    let nonPrCabangId: number | null = null;
+    if (poHasNonPrItems(po)) {
       const cabang = await resolveNonPrReceiveCabang(supabase);
-      if (!cabang) {
+      if (cabang) nonPrCabangId = cabang.id;
+      else if (isNonPrPo(po)) {
         toast.error(NON_PR_RECEIVE_CABANG_MISSING_MESSAGE);
         setItems([]);
         return;
       }
-      lockedCabangId = cabang.id;
-    }
-    // PO dari SO Reguler: barang mendarat di gudang penerima PO (dikunci),
-    // dari sana dikirim ke customer lewat DO Reguler.
-    if (isSoPo(po)) {
-      if (!po.cabang_id) {
-        toast.error("Gudang penerima PO dari SO tidak diketahui.");
-        setItems([]);
-        return;
-      }
-      lockedCabangId = Number(po.cabang_id);
     }
 
     // Fetch PO items that still have qty to receive
     const { data: poItems } = await supabase
       .from("po_items")
       .select(
-        "id, part_id, part_number, part_name, satuan, qty, qty_received, mr_id, pr_item_id, vendor_id, vendors(vendor_name)",
+        "id, part_id, part_number, part_name, satuan, qty, qty_received, mr_id, pr_item_id, so_item_id, vendor_id, vendors(vendor_name)",
       )
       .eq("po_id", po.id)
       .order("id");
@@ -319,6 +318,15 @@ export default function CreateReceivePage() {
           item.qty - (item.qty_received ?? 0) - (pendingByPoItem.get(item.id) || 0),
         );
         const pre = prefill?.get(item.id);
+        const lock = poItemReceiveLock(po, item);
+        const lockedCabangId =
+          lock === "so"
+            ? po.cabang_id
+              ? Number(po.cabang_id)
+              : null
+            : lock === "non_pr"
+              ? nonPrCabangId
+              : null;
         return {
         po_item_id: item.id,
         part_id: item.part_id,
@@ -345,6 +353,7 @@ export default function CreateReceivePage() {
           po.prs?.cabang_id ??
           po.cabang_id ??
           null,
+        cabang_locked: lockedCabangId != null,
         };
       })
       .filter((i: ReceiveItem) => i.qty_sisa > 0);
@@ -695,6 +704,8 @@ export default function CreateReceivePage() {
                                 <p className="text-[9px] text-muted-foreground font-medium uppercase">
                                   {isNonPrPo(po)
                                     ? "PO Non-PR"
+                                    : isCampuranPo(po)
+                                    ? `PO Campuran · ${po.cabang?.nama_cabang || "-"}`
                                     : isSoPo(po)
                                       ? `PO dari SO · ${po.cabang?.nama_cabang || "-"}`
                                       : po.prs?.cabang?.nama_cabang ||
@@ -775,6 +786,8 @@ export default function CreateReceivePage() {
                       " PO Non-PR: gudang penerima dikunci ke GMI-JAKARTA, konversi ke PN PR lewat Job Costing."}
                     {isSoPo(selectedPo) &&
                       ` PO dari SO Reguler: gudang penerima dikunci ke gudang penerima PO (${selectedPo?.cabang?.nama_cabang || "-"}), lalu kirim ke customer lewat DO Reguler.`}
+                    {isCampuranPo(selectedPo) &&
+                      ` PO campuran: gudang dikunci per item — item SO ke gudang penerima PO (${selectedPo?.cabang?.nama_cabang || "-"}), item Non-PR ke GMI-JAKARTA, item PR bebas.`}
                   </p>
                 </div>
                 {selectedPo?.po_is_outstanding &&
@@ -903,9 +916,7 @@ export default function CreateReceivePage() {
                               onValueChange={(val) =>
                                 updateCabangPenerima(idx, Number(val))
                               }
-                              disabled={
-                                isNonPrPo(selectedPo) || isSoPo(selectedPo)
-                              }
+                              disabled={item.cabang_locked}
                             >
                               <SelectTrigger className="h-8 text-xs font-bold">
                                 <SelectValue placeholder="Pilih gudang..." />

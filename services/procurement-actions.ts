@@ -19,6 +19,9 @@ import {
 import { applyReceiveCompletion } from "@/lib/receive-posting";
 import {
   NON_PR_RECEIVE_CABANG_MISSING_MESSAGE,
+  derivePoJenis,
+  poItemReceiveLock,
+  poItemSource,
   resolveNonPrReceiveCabang,
 } from "@/lib/po-non-pr";
 import {
@@ -1300,7 +1303,7 @@ async function _validateReceiveItems(
   const poItemIds = Array.from(new Set(items.map((i) => Number(i.po_item_id))));
   const { data: poItemRows } = await supabase
     .from("po_items")
-    .select("id, po_id, part_id, part_number, part_name, satuan, qty, qty_received, mr_id")
+    .select("id, po_id, part_id, part_number, part_name, satuan, qty, qty_received, mr_id, pr_item_id, so_item_id")
     .in("id", poItemIds);
   const poItemById = new Map((poItemRows || []).map((r: any) => [r.id, r]));
   const pending = await fetchPoItemPendingReceiveQty(supabase, poItemIds);
@@ -1327,20 +1330,24 @@ async function _validateReceiveItems(
     }
   }
 
-  // PO dari SO: barang wajib mendarat di gudang penerima PO (pos.cabang_id),
-  // dari sana baru dikirim ke customer lewat DO Reguler.
-  if (
-    poHeader.po_jenis === "so" &&
-    items.some((i) => Number(i.cabang_penerima_id) !== Number(poHeader.cabang_id))
-  ) {
-    return "Barang PO dari SO wajib diterima di gudang penerima PO.";
-  }
-  // PO Non-PR: gudang penerima dikunci ke GMI-JAKARTA (lihat lib/po-non-pr.ts).
-  if (poHeader.po_jenis === "non_pr") {
-    const nonPrCabang = await resolveNonPrReceiveCabang(supabase);
-    if (!nonPrCabang) return NON_PR_RECEIVE_CABANG_MISSING_MESSAGE;
-    if (items.some((i) => i.cabang_penerima_id !== nonPrCabang.id)) {
-      return `Barang PO Non-PR wajib diterima di gudang ${nonPrCabang.nama_cabang}.`;
+  // Gudang penerima dikunci per item (PO campuran 2026-12-10):
+  // - item SO: wajib mendarat di gudang penerima PO (pos.cabang_id), dari
+  //   sana baru dikirim ke customer lewat DO Reguler;
+  // - item Non-PR: dikunci ke GMI-JAKARTA (lihat lib/po-non-pr.ts);
+  // - item PR: bebas.
+  let nonPrCabang: { id: number; nama_cabang: string } | null | undefined;
+  for (const item of items) {
+    const pi: any = poItemById.get(Number(item.po_item_id));
+    const lock = poItemReceiveLock(poHeader, pi);
+    if (lock === "so" && Number(item.cabang_penerima_id) !== Number(poHeader.cabang_id)) {
+      return `Barang ${pi.part_number} (item SO) wajib diterima di gudang penerima PO.`;
+    }
+    if (lock === "non_pr") {
+      if (nonPrCabang === undefined) nonPrCabang = await resolveNonPrReceiveCabang(supabase);
+      if (!nonPrCabang) return NON_PR_RECEIVE_CABANG_MISSING_MESSAGE;
+      if (Number(item.cabang_penerima_id) !== nonPrCabang.id) {
+        return `Barang ${pi.part_number} (item Non-PR) wajib diterima di gudang ${nonPrCabang.nama_cabang}.`;
+      }
     }
   }
 
@@ -2209,7 +2216,7 @@ export async function createPurchaseOrder(data: {
   // "konsinyasi": PO Rekonsil ke vendor konsinyasi. Item dihitung ulang di
   // server dari rekonsil (FIFO item PR Konsinyasi), barang sudah diterima
   // lewat GR Konsinyasi jadi PO langsung "diterima penuh" (tanpa RI).
-  po_jenis?: "reguler" | "non_pr" | "so" | "konsinyasi";
+  po_jenis?: "reguler" | "non_pr" | "so" | "konsinyasi" | "campuran";
   vendor_consignment_rekonsil_id?: number | null;
   po_pr_referensi?: string;
   // PO dari SO: SO utama (lama, 1 SO) dan/atau semua SO yang dipilih.
@@ -2245,87 +2252,27 @@ export async function createPurchaseOrder(data: {
     return { error: "Tidak ada item untuk diproses ke PO." };
   }
 
+  // Jenis PO diturunkan dari item (2026-12-10): satu PO boleh campur item
+  // dari PR, Non-PR (master barang), dan SO Reguler. Satu sumber -> jenis
+  // lama (reguler / non_pr / so), lebih dari satu -> 'campuran'. Konsinyasi
+  // tetap jalur khusus (Rekonsil).
+  if (data.items.some((i) => i.so_item_id && (i.pr_item_id || i.mr_id || i.pr_id))) {
+    return { error: "Satu item PO tidak boleh berasal dari PR dan SO sekaligus." };
+  }
   const poJenis =
-    data.po_jenis === "non_pr" || data.po_jenis === "so" || data.po_jenis === "konsinyasi"
-      ? data.po_jenis
-      : "reguler";
-  // PO dari SO: lokasi PO = gudang penerima pilihan pembuat PO (RI dikunci ke
-  // sini). SO sendiri tidak punya lokasi sejak revisi 2026-10-16.
+    data.po_jenis === "konsinyasi" ? "konsinyasi" : derivePoJenis(data.items);
+  const soLines = data.items.filter((i) => poItemSource(i) === "so");
+  const nonPrLines = data.items.filter(
+    (i) => poItemSource(i) === "non_pr" && !i.mr_id && !i.pr_id,
+  );
+  // PO dari SO: lokasi PO = gudang penerima pilihan pembuat PO (RI item SO
+  // dikunci ke sini). SO sendiri tidak punya lokasi sejak revisi 2026-10-16.
   let soCabangId: number | null = null;
-  // PO dari SO bisa merujuk lebih dari satu SO (2026-11-18). Sumber kebenaran
-  // per item = so_item_id; pos.so_id cuma "SO utama" (backward-compat).
+  // PO bisa merujuk lebih dari satu SO (2026-11-18). Sumber kebenaran per
+  // item = so_item_id; pos.so_id cuma "SO utama" (backward-compat).
   let poSoIds: number[] = [];
-  if (poJenis === "so") {
-    if (!data.so_cabang_id)
-      return { error: "PO dari SO wajib memilih gudang penerima." };
-    if (data.items.some((i) => i.pr_item_id || i.mr_id || i.pr_id)) {
-      return { error: "PO dari SO tidak boleh berisi item dari PR." };
-    }
-    if (data.items.some((i) => !i.so_item_id)) {
-      return { error: "Semua item PO dari SO harus berasal dari item SO Reguler." };
-    }
-    const requestedSoIds = Array.from(
-      new Set(
-        [...(data.so_ids ?? []), data.so_id]
-          .map((id) => Number(id))
-          .filter((id) => id > 0),
-      ),
-    );
-    if (requestedSoIds.length === 0)
-      return { error: "PO dari SO wajib memilih minimal satu SO Reguler." };
-
-    const soItemIds = Array.from(new Set(data.items.map((i) => Number(i.so_item_id))));
-    const { data: soItemRows } = await supabase
-      .from("so_reguler_items")
-      .select("id, qty, part_id, so_id, so_reguler(id, so_kode, so_status)")
-      .in("id", soItemIds);
-    const soItems = new Map<number, any>(
-      (soItemRows || []).map((r: any) => [Number(r.id), r]),
-    );
-    const soOf = (r: any) => (Array.isArray(r?.so_reguler) ? r.so_reguler[0] : r?.so_reguler);
-    for (const item of data.items) {
-      const row = soItems.get(Number(item.so_item_id));
-      const so = soOf(row);
-      if (!row || !so) return { error: `Item SO untuk ${item.part_number} tidak ditemukan.` };
-      if (!requestedSoIds.includes(Number(so.id))) {
-        return { error: `Item ${item.part_number} berasal dari SO ${so.so_kode} yang tidak dipilih.` };
-      }
-      if (so.so_status === "cancelled" || so.so_status === "completed") {
-        return { error: `SO ${so.so_kode} sudah ${so.so_status === "cancelled" ? "dibatalkan" : "selesai"}.` };
-      }
-      if (Number(row.part_id) !== Number(item.part_id)) {
-        return { error: `Barang ${item.part_number} tidak sama dengan item SO ${so.so_kode}.` };
-      }
-    }
-    // Guard sisa qty SO yang belum di-PO / di-DO (race-condition guard).
-    // Dijumlah per item SO supaya baris ganda tidak lolos satu per satu.
-    const fulfillment = await fetchSoItemFulfillment(supabase, soItemIds);
-    const requested = new Map<number, number>();
-    for (const item of data.items) {
-      if (!(item.qty > 0)) return { error: `Qty ${item.part_number} harus lebih dari 0.` };
-      const id = Number(item.so_item_id);
-      requested.set(id, (requested.get(id) || 0) + item.qty);
-    }
-    for (const [id, qty] of requested) {
-      const row = soItems.get(id);
-      const { sisaPo } = computeSoItemRemaining(Number(row.qty), fulfillment.get(id));
-      if (qty > sisaPo) {
-        const it = data.items.find((i) => Number(i.so_item_id) === id)!;
-        return {
-          error: `Qty ${it.part_number} (SO ${soOf(row).so_kode}) melebihi sisa SO yang belum di-PO/DO (sisa ${sisaPo}).`,
-        };
-      }
-    }
-    // SO yang benar-benar dipakai item, urut sesuai pilihan user. SO yang
-    // dipilih tapi tidak punya item terpilih tidak ikut tercatat.
-    const usedSoIds = new Set(
-      Array.from(soItems.values()).map((r: any) => Number(soOf(r).id)),
-    );
-    poSoIds = requestedSoIds.filter((id) => usedSoIds.has(id));
-    soCabangId = Number(data.so_cabang_id);
-  } else if (data.items.some((i) => i.so_item_id)) {
-    return { error: "Item SO hanya bisa diproses lewat PO jenis SO." };
-  } else if (poJenis === "konsinyasi") {
+  if (poJenis === "konsinyasi") {
+    if (soLines.length > 0) return { error: "PO Rekonsil Konsinyasi tidak boleh berisi item SO." };
     const prep = await prepareConsignmentPoItems(
       supabase,
       data.vendor_consignment_rekonsil_id,
@@ -2333,20 +2280,70 @@ export async function createPurchaseOrder(data: {
     );
     if ("error" in prep) return { error: prep.error };
     data.items = prep.items;
-  } else if (poJenis === "non_pr") {
-    if (data.items.some((i) => i.pr_item_id || i.mr_id || i.pr_id)) {
+  } else {
+    if (soLines.length > 0) {
+      if (!data.so_cabang_id)
+        return { error: "PO berisi item SO wajib memilih gudang penerima." };
+      const soItemIds = Array.from(new Set(soLines.map((i) => Number(i.so_item_id))));
+      const { data: soItemRows } = await supabase
+        .from("so_reguler_items")
+        .select("id, qty, part_id, so_id, so_reguler(id, so_kode, so_status)")
+        .in("id", soItemIds);
+      const soItems = new Map<number, any>(
+        (soItemRows || []).map((r: any) => [Number(r.id), r]),
+      );
+      const soOf = (r: any) => (Array.isArray(r?.so_reguler) ? r.so_reguler[0] : r?.so_reguler);
+      for (const item of soLines) {
+        const row = soItems.get(Number(item.so_item_id));
+        const so = soOf(row);
+        if (!row || !so) return { error: `Item SO untuk ${item.part_number} tidak ditemukan.` };
+        if (so.so_status === "cancelled" || so.so_status === "completed") {
+          return { error: `SO ${so.so_kode} sudah ${so.so_status === "cancelled" ? "dibatalkan" : "selesai"}.` };
+        }
+        if (Number(row.part_id) !== Number(item.part_id)) {
+          return { error: `Barang ${item.part_number} tidak sama dengan item SO ${so.so_kode}.` };
+        }
+      }
+      // Guard sisa qty SO yang belum di-PO / di-DO (race-condition guard).
+      // Dijumlah per item SO supaya baris ganda tidak lolos satu per satu.
+      const fulfillment = await fetchSoItemFulfillment(supabase, soItemIds);
+      const requested = new Map<number, number>();
+      for (const item of soLines) {
+        if (!(item.qty > 0)) return { error: `Qty ${item.part_number} harus lebih dari 0.` };
+        const id = Number(item.so_item_id);
+        requested.set(id, (requested.get(id) || 0) + item.qty);
+      }
+      for (const [id, qty] of requested) {
+        const row = soItems.get(id);
+        const { sisaPo } = computeSoItemRemaining(Number(row.qty), fulfillment.get(id));
+        if (qty > sisaPo) {
+          const it = soLines.find((i) => Number(i.so_item_id) === id)!;
+          return {
+            error: `Qty ${it.part_number} (SO ${soOf(row).so_kode}) melebihi sisa SO yang belum di-PO/DO (sisa ${sisaPo}).`,
+          };
+        }
+      }
+      // SO yang benar-benar dipakai item: urut sesuai pilihan user dulu,
+      // lalu SO lain yang dirujuk item.
+      const usedSoIds = new Set(
+        Array.from(soItems.values()).map((r: any) => Number(soOf(r).id)),
+      );
+      poSoIds = [
+        ...[...(data.so_ids ?? []), data.so_id].map((id) => Number(id)),
+        ...Array.from(usedSoIds),
+      ].filter((id, idx, arr) => usedSoIds.has(id) && arr.indexOf(id) === idx);
+      soCabangId = Number(data.so_cabang_id);
+    }
+    if (data.items.some((i) => poItemSource(i) === "non_pr" && (i.mr_id || i.pr_id))) {
       return {
         error:
-          "PO Non-PR tidak boleh berisi item dari PR. Gunakan fitur Hubungkan ke PR setelah PO dibuat.",
+          "Item Non-PR tidak boleh membawa referensi PR. Gunakan fitur Hubungkan ke PR setelah PO dibuat.",
       };
     }
-    if (data.items.some((i) => !i.part_id || !(i.qty > 0))) {
-      return { error: "Barang dan qty (> 0) wajib diisi untuk semua item." };
+    if (nonPrLines.some((i) => !i.part_id || !(i.qty > 0))) {
+      return { error: "Barang dan qty (> 0) wajib diisi untuk semua item Non-PR." };
     }
-  } else if (data.items.some((i) => !i.pr_item_id || !i.mr_id)) {
-    return { error: "Item PO reguler wajib berasal dari PR." };
   }
-
 
   const { data: existingPo } = await supabase
     .from("pos")
@@ -2479,18 +2476,19 @@ export async function createPurchaseOrder(data: {
         pr_id: sourcePrIds[0] ?? null,
         po_jenis: poJenis,
         po_pr_referensi:
-          poJenis === "non_pr" ? data.po_pr_referensi?.trim() || null : null,
+          nonPrLines.length > 0 ? data.po_pr_referensi?.trim() || null : null,
         // SO utama (SO pertama). Semua SO tetap terbaca lewat item.
-        so_id: poJenis === "so" ? (poSoIds[0] ?? null) : null,
-        // Reguler: biarkan NULL -> trigger pos_fill_cabang_from_pr mengisi dari
-        // PR (lokasi PO reguler = lokasi PR, seperti sebelumnya). Non-PR:
-        // lokasi pembuat PO. SO: gudang penerima yang dipilih.
+        so_id: poSoIds[0] ?? null,
+        // Ada item SO: gudang penerima yang dipilih. Ada item PR: biarkan NULL
+        // -> trigger pos_fill_cabang_from_pr mengisi dari PR (lokasi PO
+        // reguler = lokasi PR, seperti sebelumnya). Non-PR saja: lokasi
+        // pembuat PO.
         cabang_id:
-          poJenis === "so"
+          soCabangId != null
             ? soCabangId
-            : poJenis === "non_pr"
-              ? (data.cabang_id ?? null)
-              : null,
+            : sourcePrIds.length > 0 || poJenis === "konsinyasi"
+              ? null
+              : (data.cabang_id ?? null),
         po_pic: data.po_pic,
         po_pic_id: data.po_pic_id,
         po_tanggal: data.po_tanggal,
@@ -2525,7 +2523,7 @@ export async function createPurchaseOrder(data: {
     po_id: po.id,
     mr_id: item.mr_id ?? null,
     pr_item_id: item.pr_item_id ?? null,
-    so_item_id: poJenis === "so" ? (item.so_item_id ?? null) : null,
+    so_item_id: poJenis === "konsinyasi" ? null : (item.so_item_id ?? null),
     part_id: item.part_id,
     part_number: item.part_number,
     part_name: item.part_name,
@@ -2571,7 +2569,7 @@ export async function createPurchaseOrder(data: {
   await Promise.all(
     sourcePrIds.map((prId) => applyPrConversionStatus(supabase, prId)),
   );
-  if (poJenis === "so") await refreshSoStatuses(supabase, poSoIds);
+  if (poSoIds.length > 0) await refreshSoStatuses(supabase, poSoIds);
 
   // Notify pending PO approvers
   if (approvals.length > 0) {
@@ -2603,7 +2601,7 @@ export async function createPurchaseOrder(data: {
 
   revalidatePath("/po");
   revalidatePath("/pr");
-  if (poJenis === "so") revalidatePath("/so-reguler/so");
+  if (poSoIds.length > 0) revalidatePath("/so-reguler/so");
   if (poJenis === "konsinyasi") revalidatePath("/vendor-consignment/rekonsil");
   return { success: true, data: po };
 }

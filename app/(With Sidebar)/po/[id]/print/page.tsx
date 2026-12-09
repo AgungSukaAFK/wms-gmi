@@ -213,6 +213,16 @@ export default function POPrintPage() {
                 <span className="font-bold text-slate-900">
                   : {po?.po_jenis === "non_pr"
                     ? po?.po_pr_referensi || "-"
+                    : po?.po_jenis === "campuran"
+                    ? [
+                        po?.prs?.pr_kode,
+                        poSoRefs(po).length > 0
+                          ? `SO ${poSoRefs(po).map((so) => so.so_kode).join(", ")}`
+                          : null,
+                        po?.po_pr_referensi ? `Non-PR: ${po.po_pr_referensi}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || "Campuran"
                     : po?.po_jenis === "so"
                       ? `SO ${poSoRefs(po).map((so) => so.so_kode).join(", ") || "-"}`
                       : po?.prs?.pr_kode || "-"}

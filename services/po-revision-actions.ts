@@ -18,8 +18,10 @@ import {
 import { normalizePoCurrency } from "@/lib/po-currency";
 import { PO_APPROVER_EDITABLE_STATUSES, isPoApprover } from "@/lib/po-item-status";
 import { normalizeItemTax, normalizePoTaxMode } from "@/lib/po-tax";
+import { derivePoJenis, poItemSource } from "@/lib/po-non-pr";
 import {
   PO_ITEM_SELECT,
+  type PoRevisionChanges,
   buildPoRevisionSnapshot,
   canRevisePO,
   diffPoRevision,
@@ -78,9 +80,26 @@ export type PoRevisionPayload = {
   // "revisi" (default) = purchasing/moderator, approval diulang dari awal.
   // "approver" = approver PO mengedit sebelum ada RI, approval TIDAK diulang.
   // "moderator" = moderator mengedit isi PO lengkap tanpa mengulang approval
-  //   (boleh juga PO CLOSED; item yang dibatalkan terkunci).
+  //   (boleh juga PO CLOSED).
   mode?: "revisi" | "approver" | "moderator";
+  // Gudang penerima / lokasi PO (pos.cabang_id). Diisi kalau PO belum punya
+  // (mis. item SO baru ditambahkan), atau diganti oleh moderator.
+  cabang_id?: number | null;
+  // Moderator sudah melihat & menyetujui daftar peringatan override.
+  acknowledge_warnings?: boolean;
 };
+
+export type PoRevisionResult =
+  | { error: string; success?: undefined; needsConfirmation?: undefined }
+  | { needsConfirmation: true; warnings: string[]; error?: undefined; success?: undefined }
+  | {
+      success: true;
+      revision: number;
+      warning?: string;
+      overrideWarnings?: string[];
+      error?: undefined;
+      needsConfirmation?: undefined;
+    };
 
 // Field header yang mengandung harga/pajak -- dikunci untuk edit approver
 // yang tidak punya akses harga (nilai diambil dari DB, bukan payload).
@@ -110,17 +129,22 @@ function itemTaxColumns(i: PoRevisionItemInput) {
 }
 
 /**
- * Edit / Revisi PO oleh purchasing atau moderator. Semua input PO boleh
- * diubah (header, harga/pajak, vendor, item, tambah referensi PR baru); jenis
- * PO dan SO sumber tidak bisa diganti. Setelah disimpan, alur approval diulang
- * dari awal (approvals baru dari template yang dipilih, step pertama
- * ditandatangani editor), dan revisinya dicatat lengkap di po_revisions.
+ * Edit / Revisi PO oleh purchasing, moderator, atau approver. Semua input PO
+ * boleh diubah (header, harga/pajak, vendor, item, tambah item dari PR / SO /
+ * master barang -- satu PO boleh campur sumber, jenis PO diturunkan ulang dari
+ * item). Mode revisi: alur approval diulang dari awal. Revisi dicatat lengkap
+ * di po_revisions.
  *
- * Batasan untuk PO yang sudah ada penerimaan: item yang sudah diterima / sudah
- * dipakai RI, Job Costing, atau link PR tidak bisa dihapus, dan qty tidak boleh
- * di bawah qty yang sudah diterima.
+ * Batasan bisnis (sisa PR/SO, item sudah diterima, item batal, PO closed /
+ * rejected / konsinyasi, harga 0, gudang, dst.) berlaku untuk purchasing &
+ * approver. Untuk MODERATOR semua batasan itu menjadi peringatan: server
+ * mengembalikan { needsConfirmation, warnings } sampai moderator mengirim
+ * ulang dengan acknowledge_warnings = true.
  */
-export async function revisePurchaseOrder(poId: number, payload: PoRevisionPayload) {
+export async function revisePurchaseOrder(
+  poId: number,
+  payload: PoRevisionPayload,
+): Promise<PoRevisionResult> {
   const supabase = await createClient();
   const {
     data: { user },
@@ -140,7 +164,8 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
   // Approval tidak diulang: edit approver & edit moderator.
   const keepApproval = isApproverMode || isModeratorMode;
   const hasPriceAccess = canRevisePO(roleNames);
-  if (isModeratorMode && !roleNames.includes("moderator")) {
+  const isModerator = roleNames.includes("moderator");
+  if (isModeratorMode && !isModerator) {
     return { error: "Hanya moderator yang dapat mengedit PO tanpa mengulang approval." };
   }
   if (!isApproverMode && !hasPriceAccess) {
@@ -154,6 +179,21 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
         ? "purchasing"
         : "moderator";
 
+  // Override moderator (2026-12-10): moderator yang mengedit PO (pertahankan
+  // approval ATAU approval diulang) tidak dibatasi aturan bisnis -- setiap
+  // batasan dicatat sebagai peringatan, ditampilkan ke moderator untuk
+  // dikonfirmasi (acknowledge_warnings), lalu dicatat di riwayat. Yang tetap
+  // ditolak hanya hal yang merusak integritas data (kode PO dobel, item bukan
+  // milik PO ini, qty pecahan / <= 0, item PR+SO sekaligus).
+  const override = isModerator && !isApproverMode;
+  const warnings: string[] = [];
+  // true = tolak (return error); false = dicatat sebagai peringatan.
+  const blocks = (msg: string) => {
+    if (!override) return true;
+    if (!warnings.includes(msg)) warnings.push(msg);
+    return false;
+  };
+
   const reason = payload.reason?.trim();
   if (!reason) return { error: "Alasan revisi wajib diisi." };
 
@@ -162,16 +202,28 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
   // PO CLOSED hanya bisa diedit moderator tanpa mengulang approval: revisi
   // biasa mengembalikan PO ke open, padahal qty item batal sudah dilepas.
   if (po.po_status === "closed" && !isModeratorMode) {
-    return {
-      error:
-        "PO sudah CLOSED (ada item yang dibatalkan). Hanya moderator yang bisa mengeditnya, dengan opsi approval tidak diulang.",
-    };
+    if (
+      blocks(
+        "PO sudah CLOSED (ada item yang dibatalkan). Revisi dengan approval diulang mengembalikan PO ke status open; item yang dibatalkan tetap batal.",
+      )
+    ) {
+      return {
+        error:
+          "PO sudah CLOSED (ada item yang dibatalkan). Hanya moderator yang bisa mengeditnya, dengan opsi approval tidak diulang.",
+      };
+    }
   }
   if (isModeratorMode && po.po_status === "rejected") {
-    return {
-      error:
-        "PO rejected tidak bisa diedit tanpa approval ulang. Gunakan revisi biasa (approval diulang) atau Moderator Edit untuk mengubah status approval.",
-    };
+    if (
+      blocks(
+        "PO berstatus REJECTED dan approval tidak diulang: isi PO diubah tetapi status tetap rejected (qty PR/SO tidak terpakai).",
+      )
+    ) {
+      return {
+        error:
+          "PO rejected tidak bisa diedit tanpa approval ulang. Gunakan revisi biasa (approval diulang) atau Moderator Edit untuk mengubah status approval.",
+      };
+    }
   }
   if (isApproverMode) {
     const access = await checkApproverEditAccess(supabase, po, user.id);
@@ -201,6 +253,21 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
   const items = payload.items || [];
   if (items.length === 0) return { error: "PO harus punya minimal 1 item." };
 
+  const poJenisBefore: string = po.po_jenis || "reguler";
+  // PO Rekonsil Konsinyasi: item & qty terkunci ke hasil rekonsil (FIFO PR).
+  if (poJenisBefore === "konsinyasi") {
+    if (
+      blocks(
+        "PO Rekonsil Konsinyasi diubah manual: item & qty tidak lagi sama dengan hasil Rekonsil (FIFO PR Konsinyasi).",
+      )
+    ) {
+      return {
+        error:
+          "PO Rekonsil Konsinyasi tidak bisa direvisi. Hapus PO-nya (moderator) lalu buat ulang dari Rekonsil.",
+      };
+    }
+  }
+
   const { data: currentRows } = await supabase
     .from("po_items")
     .select(PO_ITEM_SELECT)
@@ -208,15 +275,37 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
   const currentItems = flattenPoItems(currentRows || []);
   const currentById = new Map(currentItems.map((i: any) => [i.id, i]));
 
+  for (const i of items) {
+    if (i.po_item_id && !currentById.has(i.po_item_id)) {
+      return { error: `Item ${i.part_number} bukan bagian dari PO ini.` };
+    }
+  }
+
   // Item yang sudah dibatalkan terkunci: qty-nya = qty diterima dan sisa
   // batalnya sudah dikembalikan ke PR/SO. Nilainya selalu diambil dari DB
   // (payload diabaikan, mis. vendor tunggal yang diterapkan ke semua item),
   // dan kalau tidak terkirim dari form (qty 0) tetap dipertahankan.
+  // Override moderator: item batal boleh diubah (peringatan).
   const lockedIds = new Set<number>(
     currentItems.filter((i: any) => num(i.qty_cancelled) > 0).map((i: any) => i.id),
   );
   for (const id of lockedIds) {
     const cur: any = currentById.get(id);
+    const idx = items.findIndex((i) => i.po_item_id === id);
+    if (override) {
+      const sent = idx >= 0 ? items[idx] : null;
+      if (
+        sent &&
+        (num(sent.qty) !== num(cur.qty) ||
+          num(sent.harga) !== num(cur.harga) ||
+          (sent.vendor_id ?? null) !== (cur.vendor_id ?? null))
+      ) {
+        warnings.push(
+          `Item ${cur.part_number} sudah dibatalkan ${num(cur.qty_cancelled)} ${cur.satuan || ""} — nilainya tetap diubah (qty batal tidak berubah; gunakan "Pulihkan" di detail PO untuk memulihkan qty batal).`,
+        );
+      }
+      continue;
+    }
     const locked: PoRevisionItemInput = {
       po_item_id: id,
       part_id: cur.part_id,
@@ -234,11 +323,10 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
       item_pph_type: cur.item_pph_type || null,
       item_pph_rate: num(cur.item_pph_rate),
     };
-    const idx = items.findIndex((i) => i.po_item_id === id);
     if (idx >= 0) items[idx] = locked;
     else items.push(locked);
   }
-  if (items.every((i) => i.po_item_id && lockedIds.has(i.po_item_id))) {
+  if (!override && items.every((i) => i.po_item_id && lockedIds.has(i.po_item_id))) {
     return { error: "PO harus punya minimal 1 item aktif." };
   }
 
@@ -260,117 +348,143 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     for (const k of PRICE_HEADER_KEYS) (payload as any)[k] = po[k];
   }
 
-  // PO Outstanding (import ERP) boleh punya harga 0 apa adanya dari ERP.
-  const hargaOk = (h: number) => (po.po_is_outstanding ? h >= 0 : h > 0);
-  const incomplete = items.filter(
-    (i) =>
-      !(i.po_item_id && lockedIds.has(i.po_item_id)) &&
-      (!i.vendor_id || !hargaOk(i.harga) || !(i.qty > 0)),
-  );
-  if (incomplete.length > 0) {
-    return {
-      error: `Vendor, qty, dan harga wajib diisi untuk semua item: ${incomplete
-        .map((i) => i.part_number)
-        .join(", ")}`,
-    };
+  // Item batal (qty boleh 0 = sudah tidak ada sisa) dikecualikan dari cek > 0.
+  if (
+    items.some(
+      (i) =>
+        !Number.isInteger(Number(i.qty)) ||
+        Number(i.qty) < 0 ||
+        (Number(i.qty) === 0 && !(i.po_item_id && lockedIds.has(i.po_item_id))),
+    )
+  ) {
+    return { error: "Qty item harus bilangan bulat lebih dari 0." };
   }
 
-  // Item lama: link (PR/SO/barang) diambil dari DB, yang bisa diubah cuma
-  // qty, harga, vendor. Item baru: dari payload.
-  for (const i of items) {
-    if (i.po_item_id && !currentById.has(i.po_item_id)) {
-      return { error: `Item ${i.part_number} bukan bagian dari PO ini.` };
+  // PO Outstanding (import ERP) boleh punya harga 0 apa adanya dari ERP.
+  const hargaOk = (h: number) => (po.po_is_outstanding ? h >= 0 : h > 0);
+  const activeItems = items.filter((i) => !(i.po_item_id && lockedIds.has(i.po_item_id)));
+  const noVendor = activeItems.filter((i) => !i.vendor_id);
+  const noHarga = activeItems.filter((i) => !hargaOk(i.harga));
+  if (noVendor.length > 0 || noHarga.length > 0) {
+    if (!override) {
+      return {
+        error: `Vendor, qty, dan harga wajib diisi untuk semua item: ${[...noVendor, ...noHarga]
+          .map((i) => i.part_number)
+          .filter((v, idx, arr) => arr.indexOf(v) === idx)
+          .join(", ")}`,
+      };
     }
+    if (noVendor.length > 0)
+      warnings.push(`Item tanpa vendor: ${noVendor.map((i) => i.part_number).join(", ")}.`);
+    if (noHarga.length > 0)
+      warnings.push(`Item dengan harga 0: ${noHarga.map((i) => i.part_number).join(", ")}.`);
   }
+
   const keptIds = new Set(items.map((i) => i.po_item_id).filter(Boolean) as number[]);
   const removed = currentItems.filter((i: any) => !keptIds.has(i.id));
   const newItems = items.filter((i) => !i.po_item_id);
 
-  const poJenis: string = po.po_jenis || "reguler";
-  // PO Rekonsil Konsinyasi: item & qty terkunci ke hasil rekonsil (FIFO PR).
-  if (poJenis === "konsinyasi") {
-    return {
-      error:
-        "PO Rekonsil Konsinyasi tidak bisa direvisi. Hapus PO-nya (moderator) lalu buat ulang dari Rekonsil.",
-    };
-  }
-  if (poJenis === "so") {
-    if (newItems.some((i) => i.pr_item_id || i.mr_id || i.pr_id)) {
-      return { error: "PO dari SO tidak boleh berisi item dari PR." };
+  // Sumber item baru (2026-12-10: satu PO boleh campur PR, Non-PR, SO).
+  // Item lama: link (PR/SO/barang) diambil dari DB, yang bisa diubah cuma
+  // qty, harga, vendor, pajak.
+  for (const i of newItems) {
+    if (i.so_item_id && (i.pr_item_id || i.mr_id || i.pr_id)) {
+      return { error: `Item ${i.part_number} tidak boleh berasal dari PR dan SO sekaligus.` };
     }
-  } else if (newItems.some((i) => i.so_item_id)) {
-    return { error: "Item SO hanya bisa diproses lewat PO jenis SO." };
-  } else if (poJenis === "non_pr") {
-    if (newItems.some((i) => i.pr_item_id || i.mr_id || i.pr_id)) {
+    if (!i.part_id) return { error: "Barang wajib dipilih untuk semua item." };
+    if (poItemSource(i) === "non_pr" && (i.mr_id || i.pr_id)) {
       return {
-        error:
-          "PO Non-PR tidak boleh berisi item dari PR. Gunakan fitur Hubungkan ke PR di detail PO.",
+        error: `Item Non-PR ${i.part_number} tidak boleh membawa referensi PR. Gunakan fitur Hubungkan ke PR di detail PO.`,
       };
     }
-    if (newItems.some((i) => !i.part_id)) {
-      return { error: "Barang wajib dipilih untuk semua item." };
-    }
-  } else if (po.po_is_outstanding) {
-    // PO Outstanding: item baru dari master barang, link ke PR lewat
-    // "Hubungkan ke PR" di detail PO (services/po-outstanding-actions.ts).
-    if (newItems.some((i) => i.pr_item_id || i.mr_id || i.pr_id)) {
-      return {
-        error:
-          "Item baru PO Outstanding ditambah dari master barang. Hubungkan ke PR dari detail PO.",
-      };
-    }
-    if (newItems.some((i) => !i.part_id)) {
-      return { error: "Barang wajib dipilih untuk semua item." };
-    }
-  } else if (newItems.some((i) => !i.pr_item_id || !i.mr_id)) {
-    return { error: "Item PO reguler wajib berasal dari PR." };
   }
 
+  // Qty yang masih di RI menunggu approval (belum masuk qty_received).
+  const pendingRi = await fetchPoItemPendingReceiveQty(
+    supabase,
+    currentItems.map((i: any) => i.id),
+  );
+
   // Guard item yang dihapus: tidak boleh sudah diterima / dipakai dokumen lain.
+  // Override moderator: item yang sudah ada barang diterima / RI menunggu
+  // approval / Job Costing TIDAK dihapus (stok & RI tetap konsisten), tapi
+  // sisa qty-nya dibatalkan -- qty = diterima + RI pending, selisih ke
+  // qty_cancelled (sama seperti fitur Batal Item).
+  const softCancels: { item: any; keepQty: number; cancelQty: number }[] = [];
+  let hardRemoved: any[] = removed;
   if (removed.length > 0) {
     const removedIds = removed.map((i: any) => i.id);
-    const received = removed.find((i: any) => num(i.qty_received) > 0);
-    if (received) {
-      return {
-        error: `Item ${received.part_number} sudah ada barang diterima (${received.qty_received}), tidak bisa dihapus.`,
-      };
-    }
     const [{ data: riRefs }, { data: jcRefs }, { data: linkRefs }] = await Promise.all([
-      supabase.from("receive_items").select("po_item_id").in("po_item_id", removedIds).limit(1),
-      supabase.from("job_costing_items").select("po_item_id").in("po_item_id", removedIds).limit(1),
-      supabase.from("po_item_pr_links").select("po_item_id").in("po_item_id", removedIds).limit(1),
+      supabase.from("receive_items").select("po_item_id").in("po_item_id", removedIds),
+      supabase.from("job_costing_items").select("po_item_id").in("po_item_id", removedIds),
+      supabase.from("po_item_pr_links").select("po_item_id").in("po_item_id", removedIds),
     ]);
-    const blocker = (rows: any[] | null, what: string) => {
-      const ref = rows?.[0];
-      if (!ref) return null;
-      const item = removed.find((i: any) => i.id === ref.po_item_id);
-      return `Item ${item?.part_number ?? ""} sudah dipakai ${what}, tidak bisa dihapus.`;
-    };
-    const msg =
-      blocker(riRefs, "dokumen Receive Item") ||
-      blocker(jcRefs, "Job Costing") ||
-      blocker(linkRefs, "link PR (Hubungkan ke PR) — hapus link-nya dulu");
-    if (msg) return { error: msg };
+    const refSet = (rows: any[] | null) =>
+      new Set<number>((rows || []).map((r: any) => Number(r.po_item_id)));
+    const riSet = refSet(riRefs);
+    const jcSet = refSet(jcRefs);
+    const linkSet = refSet(linkRefs);
+    if (!override) {
+      const received = removed.find((i: any) => num(i.qty_received) > 0);
+      if (received) {
+        return {
+          error: `Item ${received.part_number} sudah ada barang diterima (${received.qty_received}), tidak bisa dihapus.`,
+        };
+      }
+      const blocker = (set: Set<number>, what: string) => {
+        const item = removed.find((i: any) => set.has(i.id));
+        return item ? `Item ${item.part_number} sudah dipakai ${what}, tidak bisa dihapus.` : null;
+      };
+      const msg =
+        blocker(riSet, "dokumen Receive Item") ||
+        blocker(jcSet, "Job Costing") ||
+        blocker(linkSet, "link PR (Hubungkan ke PR) — hapus link-nya dulu");
+      if (msg) return { error: msg };
+    } else {
+      hardRemoved = [];
+      for (const it of removed) {
+        const keepQty = num(it.qty_received) + (pendingRi.get(it.id) || 0);
+        if (keepQty > 0 || jcSet.has(it.id)) {
+          const cancelQty = Math.max(0, num(it.qty) - keepQty);
+          softCancels.push({ item: it, keepQty, cancelQty });
+          warnings.push(
+            `Item ${it.part_number} sudah ada barang diterima / RI (${keepQty} ${it.satuan || ""}) — tidak dihapus; sisa ${cancelQty} dibatalkan (qty jadi ${keepQty}).`,
+          );
+          if (linkSet.has(it.id))
+            warnings.push(
+              `Item ${it.part_number} punya link ke PR (Hubungkan ke PR) — qty link tidak disesuaikan otomatis, periksa di detail PO.`,
+            );
+        } else {
+          hardRemoved.push(it);
+          if (riSet.has(it.id))
+            warnings.push(
+              `Item ${it.part_number} dirujuk RI yang ditolak — rujukan item PO di RI tersebut dikosongkan.`,
+            );
+          if (linkSet.has(it.id))
+            warnings.push(`Item ${it.part_number} dihapus beserta link ke PR-nya.`);
+        }
+      }
+    }
   }
 
   // Guard qty item lama: tidak boleh di bawah qty yang sudah diterima +
   // qty di RI yang masih menunggu approval (kalau tidak, RI itu nanti
   // memposting penerimaan melebihi qty PO).
-  if (items.some((i) => !Number.isInteger(Number(i.qty)))) {
-    return { error: "Qty item harus bilangan bulat." };
-  }
-  const pendingRi = await fetchPoItemPendingReceiveQty(
-    supabase,
-    currentItems.map((i: any) => i.id),
-  );
   for (const i of items) {
     if (!i.po_item_id) continue;
     const cur = currentById.get(i.po_item_id);
-    const floor = num(cur.qty_received) + (pendingRi.get(i.po_item_id) || 0);
+    const received = num(cur.qty_received);
+    const floor = received + (pendingRi.get(i.po_item_id) || 0);
     if (i.qty < floor) {
-      return {
-        error: `Qty ${cur.part_number} tidak boleh di bawah qty yang sudah diterima + RI yang menunggu approval (${floor}).`,
-      };
+      const msg =
+        i.qty < received
+          ? `Qty ${cur.part_number} (${i.qty}) di bawah qty yang sudah diterima (${received}) — penerimaan tercatat melebihi qty PO.`
+          : `Qty ${cur.part_number} (${i.qty}) di bawah qty diterima + RI yang menunggu approval (${floor}) — RI tersebut akan menerima melebihi qty PO.`;
+      if (blocks(msg)) {
+        return {
+          error: `Qty ${cur.part_number} tidak boleh di bawah qty yang sudah diterima + RI yang menunggu approval (${floor}).`,
+        };
+      }
     }
   }
 
@@ -383,58 +497,75 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     .filter((id): id is number => Boolean(id));
   const prItemIds = Array.from(new Set(allPrItemIds));
   if (prItemIds.length !== allPrItemIds.length) {
-    return { error: "Item PR yang sama tidak boleh muncul dua kali di PO." };
+    if (blocks("Item PR yang sama muncul lebih dari sekali di PO ini.")) {
+      return { error: "Item PR yang sama tidak boleh muncul dua kali di PO." };
+    }
   }
   if (prItemIds.length > 0) {
     const [{ data: prItemRows }, converted] = await Promise.all([
       supabase
         .from("pr_items")
-        .select("id, qty, status, prs!inner(pr_status)")
+        .select("id, pr_id, mr_id, qty, status, prs!inner(pr_kode, pr_status)")
         .in("id", prItemIds),
       fetchPrItemConvertedQty(supabase, prItemIds, { excludePoId: poId }),
     ]);
-    const qtyMap = new Map((prItemRows || []).map((r: any) => [r.id, num(r.qty)]));
     const prItemRowById = new Map((prItemRows || []).map((r: any) => [r.id, r]));
+    // Dijumlah per item PR (baris ganda hasil override tidak lolos satu-satu).
+    const usedInThisPo = new Map<number, number>();
     for (const i of items) {
       const prItemId = effPrItemId(i);
       if (!prItemId) continue;
       const pri: any = prItemRowById.get(prItemId);
+      if (!pri) {
+        if (!i.po_item_id) return { error: `Item PR ${i.part_number} tidak ditemukan.` };
+        continue;
+      }
+      // Lineage item baru diambil dari DB, bukan payload.
+      if (!i.po_item_id) {
+        i.pr_id = pri.pr_id;
+        i.mr_id = pri.mr_id;
+      }
+      const prInfo = Array.isArray(pri.prs) ? pri.prs[0] : pri.prs;
       const isNewLink = !i.po_item_id || wasRejected;
-      if (isNewLink && pri) {
-        const prStatus = Array.isArray(pri.prs) ? pri.prs[0]?.pr_status : pri.prs?.pr_status;
-        if (prStatus !== "approved") {
-          return { error: `PR untuk item ${i.part_number} tidak berstatus approved (status: ${prStatus}).` };
+      if (isNewLink) {
+        if (prInfo?.pr_status !== "approved") {
+          const msg = `PR ${prInfo?.pr_kode || ""} untuk item ${i.part_number} tidak berstatus approved (status: ${prInfo?.pr_status}).`;
+          if (blocks(msg)) return { error: msg };
         }
         if (isPrItemRejected(pri)) {
-          return { error: `Item ${i.part_number} ditolak approver PR, tidak bisa di-PO.` };
+          if (blocks(`Item ${i.part_number} ditolak approver PR ${prInfo?.pr_kode || ""}.`)) {
+            return { error: `Item ${i.part_number} ditolak approver PR, tidak bisa di-PO.` };
+          }
         }
       }
-      const remaining = Math.max(0, (qtyMap.get(prItemId) ?? 0) - (converted.get(prItemId) || 0));
+      const used = usedInThisPo.get(prItemId) || 0;
+      usedInThisPo.set(prItemId, used + num(i.qty));
+      const remaining = Math.max(0, num(pri.qty) - (converted.get(prItemId) || 0) - used);
       const original =
         i.po_item_id && !wasRejected ? num(currentById.get(i.po_item_id).qty) : 0;
       if (i.qty > remaining && i.qty > original) {
-        return {
-          error: `Qty ${i.part_number} melebihi sisa yang bisa dikonversi dari PR (sisa ${remaining}).`,
-        };
+        const msg = `Qty ${i.part_number} (${i.qty}) melebihi sisa PR ${prInfo?.pr_kode || ""} yang bisa dikonversi (sisa ${remaining}).`;
+        if (blocks(msg)) {
+          return {
+            error: `Qty ${i.part_number} melebihi sisa yang bisa dikonversi dari PR (sisa ${remaining}).`,
+          };
+        }
       }
     }
   }
 
-  // Guard sisa qty SO (tanpa menghitung PO ini sendiri). PO dari SO boleh
-  // merujuk banyak SO (2026-11-18): item baru boleh dari SO mana pun yang
-  // masih open/partial; item lama tetap terikat ke item SO-nya.
-  let soIdsBefore: number[] = [];
+  // Guard sisa qty SO (tanpa menghitung PO ini sendiri). PO boleh merujuk
+  // banyak SO (2026-11-18) dan campur dengan item PR / Non-PR (2026-12-10);
+  // item lama tetap terikat ke item SO-nya.
+  const soIdsBefore = await fetchPoSoIds(supabase, poId);
   let soIdsAfter: number[] = [];
-  if (poJenis === "so") {
-    soIdsBefore = await fetchPoSoIds(supabase, poId);
-    const effSoItemId = (i: PoRevisionItemInput): number | null => {
-      const id = i.po_item_id ? currentById.get(i.po_item_id)?.so_item_id : i.so_item_id;
-      return id ? Number(id) : null;
-    };
-    if (items.some((i) => !effSoItemId(i))) {
-      return { error: "Semua item PO dari SO harus berasal dari item SO Reguler." };
-    }
-    const soItemIds = Array.from(new Set(items.map((i) => effSoItemId(i)!)));
+  const effSoItemId = (i: PoRevisionItemInput): number | null => {
+    const id = i.po_item_id ? currentById.get(i.po_item_id)?.so_item_id : i.so_item_id;
+    return id ? Number(id) : null;
+  };
+  const soLines = items.filter((i) => effSoItemId(i));
+  if (soLines.length > 0) {
+    const soItemIds = Array.from(new Set(soLines.map((i) => effSoItemId(i)!)));
     const { data: soItemRows } = await supabase
       .from("so_reguler_items")
       .select("id, qty, part_id, so_id, so_reguler(id, so_kode, so_status)")
@@ -443,18 +574,22 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
       (soItemRows || []).map((r: any) => [Number(r.id), r]),
     );
     const soOf = (r: any) => (Array.isArray(r?.so_reguler) ? r.so_reguler[0] : r?.so_reguler);
-    for (const i of items) {
+    for (const i of soLines) {
       const row = soItems.get(effSoItemId(i)!);
       const so = soOf(row);
       if (!row || !so) return { error: `Item SO untuk ${i.part_number} tidak ditemukan.` };
       if (!i.po_item_id) {
         if (so.so_status === "cancelled" || so.so_status === "completed") {
-          return {
-            error: `SO ${so.so_kode} sudah ${so.so_status === "cancelled" ? "dibatalkan" : "selesai"}, item ${i.part_number} tidak bisa ditambahkan.`,
-          };
+          const what = so.so_status === "cancelled" ? "dibatalkan" : "selesai";
+          if (blocks(`SO ${so.so_kode} sudah ${what}, item ${i.part_number} tetap ditambahkan.`)) {
+            return {
+              error: `SO ${so.so_kode} sudah ${what}, item ${i.part_number} tidak bisa ditambahkan.`,
+            };
+          }
         }
         if (Number(row.part_id) !== Number(i.part_id)) {
-          return { error: `Barang ${i.part_number} tidak sama dengan item SO ${so.so_kode}.` };
+          const msg = `Barang ${i.part_number} tidak sama dengan item SO ${so.so_kode}.`;
+          if (blocks(msg)) return { error: msg };
         }
       }
     }
@@ -463,7 +598,7 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     });
     // Dijumlah per item SO (baris ganda tidak boleh lolos satu per satu).
     const totals = new Map<number, { qty: number; original: number; part: string }>();
-    for (const i of items) {
+    for (const i of soLines) {
       const id = effSoItemId(i)!;
       const t = totals.get(id) || { qty: 0, original: 0, part: i.part_number };
       t.qty += num(i.qty);
@@ -474,9 +609,8 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
       const row = soItems.get(id);
       const { sisaPo } = computeSoItemRemaining(num(row.qty), fulfillment.get(id));
       if (t.qty > sisaPo && t.qty > t.original) {
-        return {
-          error: `Qty ${t.part} (SO ${soOf(row).so_kode}) melebihi sisa SO yang belum di-PO/DO (sisa ${sisaPo}).`,
-        };
+        const msg = `Qty ${t.part} (SO ${soOf(row).so_kode}) melebihi sisa SO yang belum di-PO/DO (sisa ${sisaPo}).`;
+        if (blocks(msg)) return { error: msg };
       }
     }
     // SO utama dipertahankan selama masih dipakai item; kalau tidak, SO
@@ -484,10 +618,38 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     const used = new Set(Array.from(soItems.values()).map((r: any) => Number(soOf(r).id)));
     soIdsAfter = [
       ...(po.so_id && used.has(Number(po.so_id)) ? [Number(po.so_id)] : []),
-      ...items
-        .map((i) => Number(soOf(soItems.get(effSoItemId(i)!)).id))
-        .filter((id) => id !== Number(po.so_id)),
+      ...soLines.map((i) => Number(soOf(soItems.get(effSoItemId(i)!)).id)),
     ].filter((id, idx, arr) => arr.indexOf(id) === idx);
+  }
+  // Item SO yang dipertahankan lewat batal sisa (override) tetap mengikat SO.
+  for (const c of softCancels) {
+    if (!c.item.so_item_id) continue;
+    const { data: row } = await supabase
+      .from("so_reguler_items")
+      .select("so_id")
+      .eq("id", c.item.so_item_id)
+      .maybeSingle();
+    if (row?.so_id && !soIdsAfter.includes(Number(row.so_id))) soIdsAfter.push(Number(row.so_id));
+  }
+
+  // Gudang / lokasi PO (pos.cabang_id): RI item SO dikunci ke sini. Diisi
+  // kalau belum ada; menggantinya cuma moderator (peringatan).
+  let nextCabangId: number | null = po.cabang_id ?? null;
+  const wantCabang = payload.cabang_id ? Number(payload.cabang_id) : null;
+  if (wantCabang && wantCabang !== Number(po.cabang_id)) {
+    if (!po.cabang_id) nextCabangId = wantCabang;
+    else if (
+      blocks(
+        "Gudang / lokasi PO diubah — RI berikutnya untuk item SO dikunci ke gudang baru; RI yang sudah ada tidak ikut pindah.",
+      )
+    ) {
+      return { error: "Gudang penerima / lokasi PO tidak bisa diubah saat edit." };
+    } else nextCabangId = wantCabang;
+  }
+  if (soLines.length > 0 && !nextCabangId) {
+    if (blocks("PO berisi item SO tetapi belum punya gudang penerima.")) {
+      return { error: "PO berisi item SO wajib punya gudang penerima. Pilih gudang penerima." };
+    }
   }
 
   // Revisi: approval diulang dari awal -- step pertama (editor) approved +
@@ -507,17 +669,46 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     const allApproved = approvals.every((a: any) => a.status === "approved");
     newStatus = approvals.length === 0 || allApproved ? "approved" : "open";
   }
+  // Sisa item dibatalkan lewat override -> PO closed (sama seperti Batal Item).
+  if (softCancels.some((c) => c.cancelQty > 0) && ["approved", "completed"].includes(newStatus)) {
+    newStatus = "closed";
+  }
+
+  // Semua peringatan override wajib dikonfirmasi moderator dulu.
+  if (override && warnings.length > 0 && !payload.acknowledge_warnings) {
+    return { needsConfirmation: true, warnings };
+  }
 
   const snapshotBefore = buildPoRevisionSnapshot(po, currentItems);
 
   // ---- Mutasi ----
-  if (removed.length > 0) {
+  if (hardRemoved.length > 0) {
     const { error } = await supabase
       .from("po_items")
       .delete()
-      .in("id", removed.map((i: any) => i.id))
+      .in("id", hardRemoved.map((i: any) => i.id))
       .eq("po_id", poId);
     if (error) return { error: `Gagal hapus item: ${error.message}` };
+  }
+  if (softCancels.length > 0) {
+    const now = new Date().toISOString();
+    const cancelBy = myProfile?.nama || user.email || "User";
+    for (const c of softCancels) {
+      if (c.cancelQty <= 0) continue;
+      const { error } = await supabase
+        .from("po_items")
+        .update({
+          qty: c.keepQty,
+          qty_cancelled: num(c.item.qty_cancelled) + c.cancelQty,
+          cancel_reason: `Dihapus moderator saat edit PO: ${reason}`,
+          cancelled_by: user.id,
+          cancelled_by_nama: cancelBy,
+          cancelled_at: now,
+        })
+        .eq("id", c.item.id)
+        .eq("po_id", poId);
+      if (error) return { error: `Gagal membatalkan item ${c.item.part_number}: ${error.message}` };
+    }
   }
   for (const i of items) {
     if (!i.po_item_id) continue;
@@ -545,7 +736,7 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
         po_id: poId,
         mr_id: i.mr_id ?? null,
         pr_item_id: i.pr_item_id ?? null,
-        so_item_id: poJenis === "so" ? (i.so_item_id ?? null) : null,
+        so_item_id: i.so_item_id ?? null,
         part_id: i.part_id,
         part_number: i.part_number,
         part_name: i.part_name,
@@ -570,17 +761,25 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
   const someReceived = afterItems.some((i: any) => num(i.qty_received) > 0);
   const receiveStatus = allReceived ? "complete" : someReceived ? "partial" : "pending";
 
+  // Jenis PO diturunkan ulang dari item (PO Outstanding & Konsinyasi tetap).
+  const poJenis: string =
+    poJenisBefore === "konsinyasi" || po.po_is_outstanding
+      ? poJenisBefore
+      : derivePoJenis(afterItems);
+  const hasNonPrItems = afterItems.some((i: any) => poItemSource(i) === "non_pr");
+
   // pr_id header = PR pertama (referensi tampilan lama), sama seperti create.
   const firstPrId =
-    poJenis === "reguler"
-      ? (afterItems.find((i: any) => i.pr_id)?.pr_id ??
-        (po.po_is_outstanding ? null : po.pr_id))
-      : po.pr_id;
+    afterItems.find((i: any) => i.pr_id)?.pr_id ??
+    (po.po_is_outstanding || poJenis !== "reguler" ? null : po.pr_id);
 
   const nextRevision = await nextPoRevisionNo(supabase, po);
   const headerPatch: Record<string, any> = {
     po_kode: poKode,
+    po_jenis: poJenis,
     pr_id: firstPrId,
+    so_id: soIdsAfter[0] ?? null,
+    cabang_id: nextCabangId,
     po_tanggal: payload.po_tanggal,
     po_estimasi: payload.po_estimasi || null,
     po_payment_term: payload.po_payment_term || null,
@@ -598,13 +797,15 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     po_pph_mode: payload.po_pph_mode ?? "percent",
     po_pph_rate: payload.po_pph_type ? (payload.po_pph_rate ?? 0) : 0,
     po_pph_amount: payload.po_pph_type ? (payload.po_pph_amount ?? 0) : 0,
-    po_pr_referensi:
-      poJenis === "non_pr" ? payload.po_pr_referensi?.trim() || null : po.po_pr_referensi,
+    po_pr_referensi: po.po_is_outstanding
+      ? po.po_pr_referensi
+      : hasNonPrItems
+        ? payload.po_pr_referensi?.trim() || null
+        : null,
     approvals,
     po_status: newStatus,
     po_receive_status: receiveStatus,
     po_revision: nextRevision,
-    ...(poJenis === "so" && soIdsAfter.length > 0 ? { so_id: soIdsAfter[0] } : {}),
   };
   const { error: headerErr } = await supabase.from("pos").update(headerPatch).eq("id", poId);
   if (headerErr) return { error: headerErr.message };
@@ -630,12 +831,20 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     await applyPrCompletionStatus(supabase, prId);
   }
   // SO yang dilepas dari PO juga disegarkan (qty-nya bebas lagi).
-  if (poJenis === "so") await refreshSoStatuses(supabase, [...soIdsBefore, ...soIdsAfter]);
+  const touchedSoIds = Array.from(new Set([...soIdsBefore, ...soIdsAfter]));
+  if (touchedSoIds.length > 0) await refreshSoStatuses(supabase, touchedSoIds);
 
   // Riwayat.
   const snapshotAfter = buildPoRevisionSnapshot({ ...po, ...headerPatch }, afterItems);
-  const changes = diffPoRevision(snapshotBefore, snapshotAfter);
-  const summary = summarizePoRevision(changes);
+  const changes: PoRevisionChanges = diffPoRevision(snapshotBefore, snapshotAfter);
+  if (warnings.length > 0) changes.override_warnings = warnings;
+  const summary = [
+    summarizePoRevision(changes),
+    poJenis !== poJenisBefore ? `jenis PO ${poJenisBefore} → ${poJenis}` : null,
+    warnings.length > 0 ? `override moderator (${warnings.length} peringatan)` : null,
+  ]
+    .filter(Boolean)
+    .join("; ");
   const editorName = myProfile?.nama || user.email || "User";
   const { error: logErr } = await supabase.from("po_revisions").insert({
     po_id: poId,
@@ -657,16 +866,21 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
   });
   if (logErr) console.error("Gagal mencatat po_revisions:", logErr.message);
 
-  // Edit moderator juga muncul di panel "Riwayat Moderator Edit".
+  // Edit moderator (atau override moderator) juga muncul di panel "Riwayat
+  // Moderator Edit".
   let modLogErr: string | null = null;
-  if (isModeratorMode) {
+  if (isModeratorMode || warnings.length > 0) {
     const { error } = await supabase.from("moderator_edit_logs").insert({
       doc_type: "po",
       doc_id: poId,
       user_id: user.id,
       user_nama: editorName,
-      summary: `Moderator edit isi PO (Rev. ${nextRevision}, approval tidak diulang): ${summary}. Alasan: ${reason}`,
-      changes: { action: "po_edit_keep_approval", revision_no: nextRevision },
+      summary: `Moderator edit isi PO (Rev. ${nextRevision}, approval ${keepApproval ? "tidak diulang" : "diulang"}): ${summary}. Alasan: ${reason}`,
+      changes: {
+        action: keepApproval ? "po_edit_keep_approval" : "po_edit_override",
+        revision_no: nextRevision,
+        override_warnings: warnings,
+      },
     });
     modLogErr = error?.message || null;
     if (modLogErr) console.error("Gagal mencatat moderator_edit_logs:", modLogErr);
@@ -675,6 +889,12 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     logErr || modLogErr
       ? `PO tersimpan, tetapi riwayat gagal dicatat: ${[logErr?.message, modLogErr].filter(Boolean).join("; ")}`
       : undefined;
+
+  revalidatePath("/po");
+  revalidatePath(`/po/${poId}`);
+  revalidatePath("/pr");
+  revalidatePath("/receive");
+  if (touchedSoIds.length > 0) revalidatePath("/so-reguler/so");
 
   if (keepApproval) {
     // Approval tidak diulang: cukup kabari PIC + approver lain bahwa isi PO
@@ -698,11 +918,7 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
         metadata: { document_number: poKode, revision_no: nextRevision },
       }).catch(console.error);
     }
-    revalidatePath("/po");
-    revalidatePath(`/po/${poId}`);
-    revalidatePath("/pr");
-    if (poJenis === "so") revalidatePath("/so-reguler/so");
-    return { success: true, revision: nextRevision, warning: historyWarning };
+    return { success: true, revision: nextRevision, warning: historyWarning, overrideWarnings: warnings };
   }
 
   // Notifikasi: approver yang pending + PIC PO (kalau bukan editornya sendiri).
@@ -720,11 +936,7 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     }).catch(console.error);
   }
 
-  revalidatePath("/po");
-  revalidatePath(`/po/${poId}`);
-  revalidatePath("/pr");
-  if (poJenis === "so") revalidatePath("/so-reguler/so");
-  return { success: true, revision: nextRevision };
+  return { success: true, revision: nextRevision, warning: historyWarning, overrideWarnings: warnings };
 }
 
 export async function getPoRevisions(poId: number) {
@@ -785,6 +997,9 @@ export async function getPoEditAccess(poId: number): Promise<{
   priceLocked: boolean;
   // Moderator boleh memilih "pertahankan approval" (mode "moderator").
   canKeepApproval?: boolean;
+  // Moderator: semua batasan jadi peringatan (override), lihat
+  // revisePurchaseOrder.
+  isModerator?: boolean;
   reason?: string;
 }> {
   const supabase = await createClient();
@@ -807,12 +1022,13 @@ export async function getPoEditAccess(poId: number): Promise<{
     .filter(Boolean);
   const hasPriceAccess = canRevisePO(roleNames);
   const isModerator = roleNames.includes("moderator");
-  const canKeepApproval =
-    isModerator && po.po_status !== "rejected" && po.po_jenis !== "konsinyasi";
+  // Moderator override: semua PO (termasuk rejected / konsinyasi / closed)
+  // bisa diedit, batasannya jadi peringatan.
+  const canKeepApproval = isModerator;
 
   if (po.po_status === "closed") {
-    if (canKeepApproval) {
-      return { mode: "moderator", priceLocked: false, canKeepApproval: true };
+    if (isModerator) {
+      return { mode: "moderator", priceLocked: false, canKeepApproval: true, isModerator: true };
     }
     return {
       mode: null,
@@ -825,7 +1041,7 @@ export async function getPoEditAccess(poId: number): Promise<{
     if (!blocked) return { mode: "approver", priceLocked: !hasPriceAccess };
     if (!hasPriceAccess) return { mode: null, priceLocked: true, reason: blocked };
   }
-  if (hasPriceAccess) return { mode: "revisi", priceLocked: false, canKeepApproval };
+  if (hasPriceAccess) return { mode: "revisi", priceLocked: false, canKeepApproval, isModerator };
   return {
     mode: null,
     priceLocked: true,

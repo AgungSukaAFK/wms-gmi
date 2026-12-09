@@ -146,7 +146,10 @@ export default function PoNonPrListPage() {
         .select(
           "id, part_number, part_name, satuan, qty, qty_received, pos!inner(id, po_kode, po_tanggal, po_status, po_jenis, po_pr_referensi), po_item_pr_links(id)",
         )
-        .eq("pos.po_jenis", "non_pr")
+        // PO campuran: hanya item Non-PR (tanpa PR & SO).
+        .in("pos.po_jenis", ["non_pr", "campuran"])
+        .is("pr_item_id", null)
+        .is("so_item_id", null)
         .neq("pos.po_status", "rejected")
         .order("id", { ascending: false })
         .limit(500);

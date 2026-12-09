@@ -62,6 +62,7 @@ function jenisPoLabel(po: any): string {
   if (po?.po_is_outstanding) return "Outstanding";
   if (po?.po_jenis === "non_pr") return "Non-PR";
   if (po?.po_jenis === "so") return "SO";
+  if (po?.po_jenis === "campuran") return "Campuran";
   return "Reguler";
 }
 
@@ -105,8 +106,9 @@ export async function buildPoExportWorkbook(
     "po_items",
     `id, po_id, part_number, part_name, satuan, qty, qty_received, harga,
      qty_cancelled, item_detail_status, item_estimasi,
-     mr_id, pr_item_id, ost_pr_ref, ost_proyek_ref,
-     item_ppn_rate, item_pph_type, item_pph_rate, vendors(vendor_name)`,
+     mr_id, pr_item_id, so_item_id, ost_pr_ref, ost_proyek_ref,
+     item_ppn_rate, item_pph_type, item_pph_rate, vendors(vendor_name),
+     so_reguler_items(so_reguler(so_kode))`,
     "po_id",
     poIds,
   );
@@ -263,7 +265,14 @@ export async function buildPoExportWorkbook(
     const isItemTaxMode = totals.taxMode === "item";
     const soRef = po.po_jenis === "so" ? `SO ${one(po.so_reguler)?.so_kode || "-"}` : null;
 
+    // PO campuran: referensi SO per item (item SO), PR / Non-PR lainnya.
+    const itemSoRef = (item: any) => {
+      if (!item.so_item_id) return null;
+      const kode = one(one(item.so_reguler_items)?.so_reguler)?.so_kode;
+      return kode ? `SO ${kode}` : soRef || "SO";
+    };
     const refPr = (item: any) =>
+      itemSoRef(item) ||
       soRef ||
       one(prItemById.get(item.pr_item_id)?.prs)?.pr_kode ||
       item.ost_pr_ref ||

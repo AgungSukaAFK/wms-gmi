@@ -54,7 +54,9 @@ import { randomUUID, toYmdLocal } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import {
   fetchPoItemJcUsage,
+  isNonPrPoItem,
   NON_PR_RECEIVE_CABANG_MISSING_MESSAGE,
+  poHasNonPrItems,
   resolveNonPrReceiveCabang,
 } from "@/lib/po-non-pr";
 import { canViewPOPrice } from "@/lib/po-price-access";
@@ -236,12 +238,12 @@ function JobCostingCreateForm() {
       const { data: po } = await supabase
         .from("pos")
         .select(
-          "id, po_kode, po_jenis, po_currency, po_items(id, part_id, part_number, part_name, satuan, qty_received, harga)",
+          "id, po_kode, po_jenis, po_currency, po_items(id, part_id, part_number, part_name, satuan, qty_received, harga, pr_item_id, so_item_id)",
         )
         .eq("id", sourcePoId)
         .maybeSingle();
-      if (!po || po.po_jenis !== "non_pr") {
-        toast.error("PO sumber tidak ditemukan atau bukan PO Non-PR.");
+      if (!po || !poHasNonPrItems(po)) {
+        toast.error("PO sumber tidak ditemukan atau tidak berisi item Non-PR.");
         return;
       }
       const cabang = await resolveNonPrReceiveCabang(supabase);
@@ -254,7 +256,10 @@ function JobCostingCreateForm() {
       setSourceLocationType("cabang");
       setSelectedSourceCabangId(String(cabang.id));
 
-      const poItems = (po.po_items || []) as any[];
+      // PO campuran: hanya item Non-PR yang jadi bahan Job Costing.
+      const poItems = ((po.po_items || []) as any[]).filter((i) =>
+        isNonPrPoItem(po, i),
+      );
       const usage = await fetchPoItemJcUsage(
         supabase,
         poItems.map((i) => i.id),

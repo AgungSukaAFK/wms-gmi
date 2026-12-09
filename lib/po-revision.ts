@@ -128,6 +128,8 @@ export type PoRevisionChanges = {
     changed: PoRevisionItemChange[];
   };
   totals: { before: number; after: number; currency: string };
+  // Peringatan override moderator yang dikonfirmasi saat edit (2026-12-10).
+  override_warnings?: string[];
 };
 
 const num = (v: any) => Number(v) || 0;

@@ -85,7 +85,13 @@ import {
 import { PoVendorPicker, type PoVendorOption } from "@/components/po/po-vendor-picker";
 import { PoItemTaxPicker } from "@/components/po/po-item-tax-picker";
 import { fetchPrItemConvertedQty } from "@/lib/pr-po-coverage";
-import type { PoJenis } from "@/lib/po-non-pr";
+import {
+  PO_ITEM_SOURCE_LABEL,
+  PO_JENIS_LABEL,
+  derivePoJenis,
+  poItemSource,
+  type PoItemSource,
+} from "@/lib/po-non-pr";
 import {
   computeSoItemRemaining,
   fetchSoItemFulfillment,
@@ -166,23 +172,21 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
   const [userProfile, setUserProfile] = useState<any>(null);
   const [canViewPrice, setCanViewPrice] = useState(false);
 
-  // Jenis PO: "reguler" = item ditarik dari PR WMS; "non_pr" = item dipilih
-  // bebas dari master barang (PN/satuan beli beda dengan PR), PR cuma
-  // referensi teks. Lihat lib/po-non-pr.ts.
-  const [poJenis, setPoJenis] = useState<PoJenis>("reguler");
+  // Sumber item (2026-12-10): satu PO boleh campur item dari PR WMS, SO
+  // Reguler, dan Non-PR (bebas dari master barang, PR cuma referensi teks).
+  // Tab hanya memilih panel yang tampil -- item dari tab lain tetap ada.
+  // Jenis PO diturunkan dari item (derivePoJenis, lib/po-non-pr.ts).
+  const [sourceTab, setSourceTab] = useState<PoItemSource>("pr");
   const [prReferensi, setPrReferensi] = useState("");
   const [barangSearch, setBarangSearch] = useState("");
   const [debouncedBarangSearch] = useDebounce(barangSearch, 300);
   const [barangResults, setBarangResults] = useState<any[]>([]);
   const [barangLoading, setBarangLoading] = useState(false);
   const [barangPopoverOpen, setBarangPopoverOpen] = useState(false);
-  const isNonPr = poJenis === "non_pr";
-  const isSo = poJenis === "so";
   // Edit PO Outstanding (import ERP, lib/po-outstanding.ts): item dimuat apa
   // adanya & barang bisa ditambah dari master seperti Non-PR; link ke PR
   // dikelola dari detail PO, bukan di form ini.
   const [isOutstanding, setIsOutstanding] = useState(false);
-  const isFreeItems = isNonPr || isOutstanding;
 
   // PO dari SO Reguler: bisa lebih dari 1 SO (2026-11-18), item = sisa SO
   // yang belum di-PO/DO. Tiap baris item tetap terikat ke 1 item SO.
@@ -195,6 +199,8 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
   const [soPopoverOpen, setSoPopoverOpen] = useState(false);
   // Gudang penerima PO dari SO (SO tidak punya lokasi). Default gudang akun.
   const [soCabangId, setSoCabangId] = useState("");
+  // Edit: gudang/lokasi PO diganti manual (dikirim ke server hanya kalau ya).
+  const [cabangTouched, setCabangTouched] = useState(false);
   const [cabangOptions, setCabangOptions] = useState<
     { id: number; nama_cabang: string }[]
   >([]);
@@ -264,9 +270,15 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
   const [canKeepApproval, setCanKeepApproval] = useState(false);
   const [keepApproval, setKeepApproval] = useState(false);
   const [editDeniedReason, setEditDeniedReason] = useState<string | null>(null);
+  // Editor moderator: semua batasan jadi peringatan (override), lihat
+  // revisePurchaseOrder. Berlaku untuk mode revisi maupun pertahankan approval.
+  const [isModeratorEditor, setIsModeratorEditor] = useState(false);
   // Approver tanpa akses harga: harga/pajak/diskon/ongkir terkunci.
   const [priceLocked, setPriceLocked] = useState(false);
   const isApproverEdit = isEdit && editMode === "approver";
+  // Override moderator: tidak ada clamp qty / kunci item / wajib harga-vendor
+  // di form; server mengembalikan daftar peringatan untuk dikonfirmasi.
+  const overrideMode = isEdit && isModeratorEditor && !isApproverEdit;
   // Edit moderator tanpa approval ulang.
   const isModeratorKeepEdit =
     isEdit && (editMode === "moderator" || (editMode === "revisi" && keepApproval));
@@ -289,7 +301,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
       return;
     }
     if (initialSoId) {
-      setPoJenis("so");
+      setSourceTab("so");
       handleToggleSo({ id: initialSoId });
     }
   }, []);
@@ -302,9 +314,10 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         .select(
           "id, so_kode, so_status, so_tanggal, customer_po_no, customer:customers!customer_id(customer_name)",
         )
-        .in("so_status", ["open", "partial"])
         .order("created_at", { ascending: false })
         .limit(30);
+      // Override moderator: SO status apa pun bisa dipilih (peringatan).
+      if (!overrideMode) q = q.in("so_status", ["open", "partial"]);
       // Cari utama by Nomor PO Customer, kode SO tetap ikut dicari.
       // Karakter , ( ) dibuang karena memecah sintaks filter .or().
       const term = debouncedSoSearch.replace(/[,()]/g, " ").trim();
@@ -314,7 +327,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
       setSoResults(data || []);
     };
     run();
-  }, [debouncedSoSearch, soPopoverOpen]);
+  }, [debouncedSoSearch, soPopoverOpen, overrideMode]);
 
   const SO_SELECT =
     "id, so_kode, so_status, so_tanggal, customer_po_no, customer:customers!customer_id(customer_name), so_reguler_items(id, part_id, part_number, part_name, satuan, qty)";
@@ -376,10 +389,15 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         (i) => i.so_id === soRef.id && (i.qty_received || 0) > 0,
       );
       if (received) {
-        toast.error(
-          `SO ${soRef.so_kode || ""} tidak bisa dilepas: item ${received.part_number} sudah ada barang diterima.`,
+        if (!overrideMode) {
+          toast.error(
+            `SO ${soRef.so_kode || ""} tidak bisa dilepas: item ${received.part_number} sudah ada barang diterima.`,
+          );
+          return;
+        }
+        toast.warning(
+          `Item ${received.part_number} sudah ada barang diterima: tidak dihapus, sisa qty-nya akan dibatalkan saat disimpan.`,
         );
-        return;
       }
       setSelectedSos((prev) => prev.filter((s) => s.id !== soRef.id));
       setPoItems((prev) => prev.filter((i) => i.so_id !== soRef.id));
@@ -394,13 +412,16 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         .select(SO_SELECT)
         .eq("id", soRef.id)
         .maybeSingle();
-      if (!so || so.so_status === "cancelled" || so.so_status === "completed") {
-        toast.error(
-          so
-            ? `SO ${so.so_kode} tidak bisa di-PO (status ${so.so_status}).`
-            : "SO tidak ditemukan.",
-        );
+      if (!so) {
+        toast.error("SO tidak ditemukan.");
         return;
+      }
+      if (so.so_status === "cancelled" || so.so_status === "completed") {
+        if (!overrideMode) {
+          toast.error(`SO ${so.so_kode} tidak bisa di-PO (status ${so.so_status}).`);
+          return;
+        }
+        toast.warning(`SO ${so.so_kode} berstatus ${so.so_status} — tetap bisa dipakai (override).`);
       }
       const existingMap = new Map<number, any>(
         editExistingItems
@@ -412,8 +433,11 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         defaultSelected: true,
       });
       if (!rows.some((i) => i.remaining > 0 || i.po_item_id)) {
-        toast.error(`Semua item SO ${so.so_kode} sudah di-PO / dikirim.`);
-        return;
+        if (!overrideMode) {
+          toast.error(`Semua item SO ${so.so_kode} sudah di-PO / dikirim.`);
+          return;
+        }
+        toast.warning(`Semua item SO ${so.so_kode} sudah di-PO / dikirim — centang manual item yang tetap ingin di-PO.`);
       }
       setSelectedSos((prev) =>
         prev.some((s) => s.id === so.id) ? prev : [...prev, so],
@@ -435,7 +459,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
 
   useEffect(() => {
     fetchApprovedPRs();
-  }, [debouncedPrSearch]);
+  }, [debouncedPrSearch, overrideMode]);
 
   useEffect(() => {
     if (!barangPopoverOpen) return;
@@ -459,21 +483,15 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
     run();
   }, [debouncedBarangSearch, barangPopoverOpen]);
 
-  const switchPoJenis = (next: PoJenis) => {
-    if (next === poJenis) return;
-    setPoJenis(next);
-    setSelectedPrs([]);
-    setExpandedPrIds([]);
-    setSelectedSos([]);
-    setExpandedSoIds([]);
-    setPoItems([]);
-  };
-
   const handleAddBarang = (b: any) => {
     setBarangPopoverOpen(false);
     setBarangSearch("");
-    if (poItems.some((i) => i.part_id === b.id)) {
-      toast.info(`${b.part_number} sudah ada di daftar item.`);
+    if (
+      poItems.some(
+        (i) => i.part_id === b.id && poItemSource(i) === "non_pr",
+      )
+    ) {
+      toast.info(`${b.part_number} sudah ada di daftar item Non-PR.`);
       return;
     }
     setPoItems((prev) => [
@@ -500,10 +518,15 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
   const removeItem = (idx: number) => {
     const target = poItems[idx];
     if ((target?.qty_received || 0) > 0) {
-      toast.error(
-        `${target.part_number} sudah ada barang diterima, tidak bisa dihapus.`,
+      if (!overrideMode) {
+        toast.error(
+          `${target.part_number} sudah ada barang diterima, tidak bisa dihapus.`,
+        );
+        return;
+      }
+      toast.warning(
+        `${target.part_number} sudah ada barang diterima: tidak dihapus, sisa qty-nya akan dibatalkan saat disimpan.`,
       );
-      return;
     }
     setPoItems((prev) => prev.filter((_, i) => i !== idx));
   };
@@ -532,6 +555,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         const access = await getPoEditAccess(editPoId);
         setEditMode(access.mode);
         setCanKeepApproval(Boolean(access.canKeepApproval));
+        setIsModeratorEditor(Boolean(access.isModerator));
         setKeepApproval(access.mode === "moderator");
         setPriceLocked(access.mode === "approver" && access.priceLocked);
         setEditDeniedReason(access.reason ?? null);
@@ -577,11 +601,12 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
       .select(
         "id, pr_kode, pr_status, pr_convert_status, pr_tanggal, cabang(nama_cabang), profiles(nama)",
       )
-      .eq("pr_status", "approved")
-      // PR Konsinyasi di-PO lewat Rekonsil (FIFO), bukan dari form ini.
-      .neq("pr_jenis", "konsinyasi")
       .order("created_at", { ascending: false })
       .limit(50);
+    // PR Konsinyasi di-PO lewat Rekonsil (FIFO), bukan dari form ini.
+    // Override moderator: PR status / jenis apa pun bisa dipilih (peringatan).
+    if (!overrideMode)
+      query = query.eq("pr_status", "approved").neq("pr_jenis", "konsinyasi");
 
     if (debouncedPrSearch) {
       query = query.ilike("pr_kode", `%${debouncedPrSearch}%`);
@@ -613,14 +638,21 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
       .from("pr_items")
       .select("id, mr_id, part_id, part_number, part_name, satuan, qty, status")
       .eq("pr_id", pr.id)
-      .neq("status", "rejected")
       .order("created_at");
     if (error) throw error;
 
-    const prItemIds = (items || []).map((i: any) => i.id);
+    // Item PR yang ditolak approver tidak bisa di-PO (override moderator:
+    // tetap ditampilkan, server mencatat peringatan).
+    const usable = (items || []).filter(
+      (i: any) =>
+        i.status !== "rejected" ||
+        overrideMode ||
+        existingByPrItemId?.has(i.id),
+    );
+    const prItemIds = usable.map((i: any) => i.id);
     const convertedMap = await fetchConvertedMap(prItemIds);
 
-    return (items || []).map((item: any) => {
+    return usable.map((item: any) => {
       const remaining = Math.max(0, item.qty - (convertedMap[item.id] || 0));
       const base: POItem = {
         mr_id: item.mr_id,
@@ -653,10 +685,15 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         (i) => i.pr_id === pr.id && (i.qty_received || 0) > 0,
       );
       if (received) {
-        toast.error(
-          `PR ${pr.pr_kode} tidak bisa dilepas: item ${received.part_number} sudah ada barang diterima.`,
+        if (!overrideMode) {
+          toast.error(
+            `PR ${pr.pr_kode} tidak bisa dilepas: item ${received.part_number} sudah ada barang diterima.`,
+          );
+          return;
+        }
+        toast.warning(
+          `Item ${received.part_number} sudah ada barang diterima: tidak dihapus, sisa qty-nya akan dibatalkan saat disimpan.`,
         );
-        return;
       }
       setSelectedPrs((prev) => prev.filter((p) => p.id !== pr.id));
       setPoItems((prev) => prev.filter((i) => i.pr_id !== pr.id));
@@ -683,10 +720,15 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         );
         return;
       }
-      if (!newItems.some((i) => i.remaining > 0)) {
-        unselect();
-        toast.error(`Semua item PR ${pr.pr_kode} sudah di-PO penuh.`);
-        return;
+      if (!newItems.some((i) => i.remaining > 0 || i.po_item_id)) {
+        if (!overrideMode) {
+          unselect();
+          toast.error(`Semua item PR ${pr.pr_kode} sudah di-PO penuh.`);
+          return;
+        }
+        toast.warning(
+          `Semua item PR ${pr.pr_kode} sudah di-PO penuh — centang manual item yang tetap ingin di-PO.`,
+        );
       }
       setPoItems((prev) => [
         ...prev.filter((i) => i.pr_id !== pr.id),
@@ -780,7 +822,6 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
       setEditExistingItems(existing);
 
       // Header
-      setPoJenis((po.po_jenis || "reguler") as PoJenis);
       setIsOutstanding(Boolean(po.po_is_outstanding));
       if (po.cabang_id) setSoCabangId(String(po.cabang_id));
       setPoKode(po.po_kode || "");
@@ -813,8 +854,11 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
       );
       setVendorMode(vendorIds.size > 1 ? "item" : "single");
 
-      // Item
+      // Item. Satu PO boleh campur sumber (2026-12-10): item PR dimuat per
+      // PR (baris PR yang bukan bagian PO lama tidak tercentang), item SO
+      // per SO, sisanya (Non-PR / PR-SO yang sudah hilang) apa adanya.
       const jenis = po.po_jenis || "reguler";
+      setSourceTab(jenis === "so" ? "so" : jenis === "non_pr" ? "non_pr" : "pr");
       let nextItems: POItem[] = [];
       if (po.po_is_outstanding) {
         nextItems = existing.map((e: any) => {
@@ -822,51 +866,8 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
           const pr = Array.isArray(pri?.prs) ? pri.prs[0] : pri?.prs;
           return existingToItem(e, pr?.pr_kode || "");
         });
-      } else if (jenis === "non_pr") {
-        nextItems = existing.map((e: any) => existingToItem(e));
-      } else if (jenis === "so") {
-        // Semua SO yang dirujuk item PO (SO utama dulu).
-        const soItemIds = existing
-          .map((e: any) => e.so_item_id)
-          .filter((id: any): id is number => Boolean(id));
-        const { data: soItemRows } = soItemIds.length
-          ? await supabase.from("so_reguler_items").select("id, so_id").in("id", soItemIds)
-          : { data: [] as any[] };
-        const soIds = Array.from(
-          new Set<number>(
-            [po.so_id, ...(soItemRows || []).map((r: any) => r.so_id)]
-              .filter(Boolean)
-              .map(Number),
-          ),
-        );
-        const { data: soRows } = soIds.length
-          ? await supabase.from("so_reguler").select(SO_SELECT).in("id", soIds)
-          : { data: [] as any[] };
-        const soList = (soRows || []).sort(
-          (a: any, b: any) => soIds.indexOf(a.id) - soIds.indexOf(b.id),
-        );
-        setSelectedSos(soList);
-        setExpandedSoIds(soList.map((so: any) => so.id));
-        const bySoItem = new Map<number, any>(
-          existing.map((e: any) => [e.so_item_id, e]),
-        );
-        for (const so of soList) {
-          // Item SO yang bukan bagian PO lama jangan otomatis tercentang.
-          nextItems.push(
-            ...(await buildSoRows(so, {
-              existingBySoItem: bySoItem,
-              defaultSelected: false,
-              vendor: vendor ?? null,
-            })),
-          );
-        }
-        const covered = new Set(nextItems.map((i) => i.po_item_id));
-        nextItems.push(
-          ...existing
-            .filter((e: any) => !covered.has(e.id))
-            .map((e: any) => existingToItem(e)),
-        );
       } else {
+        // --- PR
         const prIds = Array.from(
           new Set(
             existing
@@ -898,7 +899,46 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
             ...rowsForPr.map((r) => (r.po_item_id ? r : { ...r, selected: false })),
           );
         }
-        // Item PO yang PR-nya sudah tidak ada tetap ditampilkan.
+
+        // --- SO (SO utama dulu)
+        const soItemIds = existing
+          .map((e: any) => e.so_item_id)
+          .filter((id: any): id is number => Boolean(id));
+        const { data: soItemRows } = soItemIds.length
+          ? await supabase.from("so_reguler_items").select("id, so_id").in("id", soItemIds)
+          : { data: [] as any[] };
+        const soIds = Array.from(
+          new Set<number>(
+            [po.so_id, ...(soItemRows || []).map((r: any) => r.so_id)]
+              .filter(Boolean)
+              .map(Number),
+          ),
+        );
+        const { data: soRows } = soIds.length
+          ? await supabase.from("so_reguler").select(SO_SELECT).in("id", soIds)
+          : { data: [] as any[] };
+        const soList = (soRows || []).sort(
+          (a: any, b: any) => soIds.indexOf(a.id) - soIds.indexOf(b.id),
+        );
+        setSelectedSos(soList);
+        setExpandedSoIds(soList.map((so: any) => so.id));
+        const bySoItem = new Map<number, any>(
+          existing
+            .filter((e: any) => e.so_item_id)
+            .map((e: any) => [e.so_item_id, e]),
+        );
+        for (const so of soList) {
+          // Item SO yang bukan bagian PO lama jangan otomatis tercentang.
+          nextItems.push(
+            ...(await buildSoRows(so, {
+              existingBySoItem: bySoItem,
+              defaultSelected: false,
+              vendor: vendor ?? null,
+            })),
+          );
+        }
+
+        // --- Non-PR + item yang PR/SO-nya sudah tidak ada: apa adanya.
         const covered = new Set(nextItems.map((i) => i.po_item_id));
         nextItems.push(
           ...existing
@@ -916,10 +956,15 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
   const toggleItemSelected = (idx: number, checked: boolean) => {
     const target = poItems[idx];
     if (!checked && (target?.qty_received || 0) > 0) {
-      toast.error(
-        `${target.part_number} sudah ada barang diterima, tidak bisa dikeluarkan dari PO.`,
+      if (!overrideMode) {
+        toast.error(
+          `${target.part_number} sudah ada barang diterima, tidak bisa dikeluarkan dari PO.`,
+        );
+        return;
+      }
+      toast.warning(
+        `${target.part_number} sudah ada barang diterima: tidak dihapus, sisa qty-nya akan dibatalkan saat disimpan.`,
       );
-      return;
     }
     setPoItems((prev) =>
       prev.map((item, i) =>
@@ -931,7 +976,8 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
   const toggleAllItems = (checked: boolean) => {
     setPoItems((prev) =>
       prev.map((item) =>
-        item.remaining > 0 && (checked || !(item.qty_received || 0))
+        overrideMode ||
+        (item.remaining > 0 && (checked || !(item.qty_received || 0)))
           ? { ...item, selected: checked }
           : item,
       ),
@@ -944,10 +990,13 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         i === idx
           ? {
               ...item,
-              qty: Math.max(
-                item.qty_received || 0,
-                Math.min(qty, item.remaining),
-              ),
+              // Override moderator: tanpa batas sisa / qty diterima.
+              qty: overrideMode
+                ? Math.max(0, Math.floor(qty))
+                : Math.max(
+                    item.qty_received || 0,
+                    Math.min(qty, item.remaining),
+                  ),
             }
           : item,
       ),
@@ -1091,32 +1140,88 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
     poTax,
   );
 
-  const selectableItemCount = poItems.filter((it) => it.remaining > 0).length;
+  const selectableItemCount = poItems.filter(
+    (it) => overrideMode || it.remaining > 0,
+  ).length;
   const allItemsSelected =
     selectableItemCount > 0 &&
-    poItems.filter((it) => it.remaining > 0).every((it) => it.selected);
+    poItems
+      .filter((it) => overrideMode || it.remaining > 0)
+      .every((it) => it.selected);
 
-  // Alasan tombol "Lanjut" di langkah 1 (PO dari PR) belum aktif.
-  const prStep1Blocker =
+  // Komposisi sumber item terpilih (PO campuran).
+  const chosenItems = poItems.filter((i) => i.selected);
+  const sourceCount = (src: PoItemSource) =>
+    chosenItems.filter((i) => poItemSource(i) === src).length;
+  const hasSoItems = sourceCount("so") > 0;
+  const hasPrItems = sourceCount("pr") > 0;
+  // Item tanpa PR & SO. PO Outstanding: item "belum PR", bukan Non-PR.
+  const hasFreeItems = !isOutstanding && sourceCount("non_pr") > 0;
+  const derivedJenis = isOutstanding
+    ? "reguler"
+    : derivePoJenis(chosenItems);
+  const sourceSummary = isOutstanding
+    ? "PO Outstanding"
+    : [
+        hasPrItems
+          ? `PR ${Array.from(
+              new Set(
+                chosenItems
+                  .filter((i) => poItemSource(i) === "pr")
+                  .map((i) => i.pr_kode)
+                  .filter(Boolean),
+              ),
+            ).join(", ")}`
+          : null,
+        hasSoItems
+          ? `SO ${Array.from(
+              new Set(
+                chosenItems
+                  .filter((i) => poItemSource(i) === "so")
+                  .map((i) => i.so_kode)
+                  .filter(Boolean),
+              ),
+            ).join(", ")}`
+          : null,
+        hasFreeItems
+          ? `Non-PR${prReferensi.trim() ? ` (Ref: ${prReferensi.trim()})` : ""}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · ") || "-";
+
+  // Alasan tombol "Lanjut" di langkah 1 belum aktif.
+  const step1Blocker =
     loadingPrIds.length > 0
       ? "Tunggu, item PR sedang dimuat..."
-      : selectedPrs.length === 0
-        ? "Pilih minimal satu PR."
-        : !poItems.some((i) => i.selected)
-          ? "Tidak ada item PR yang bisa di-PO."
-          : null;
+      : loadingSoIds.length > 0
+        ? "Tunggu, item SO sedang dimuat..."
+        : chosenItems.length === 0
+          ? "Pilih minimal satu item (dari PR, SO, atau Non-PR)."
+          : hasSoItems && !soCabangId && !overrideMode
+            ? "Pilih gudang penerima untuk item SO (tab SO Reguler)."
+            : null;
+
+  // Peringatan per baris untuk override moderator (batasan yang dilanggar).
+  const rowWarnings = (item: POItem): string[] => {
+    if (!overrideMode || !item.selected) return [];
+    const w: string[] = [];
+    if (Number.isFinite(item.remaining) && item.qty > item.remaining)
+      w.push(`Melebihi sisa ${item.remaining}`);
+    if (item.qty < (item.qty_received || 0)) w.push("Di bawah qty diterima");
+    if ((item.qty_cancelled || 0) > 0) w.push("Item sudah dibatalkan");
+    if (!isOutstanding && !(item.harga > 0)) w.push("Harga 0");
+    if (!item.vendor_id) w.push("Tanpa vendor");
+    return w;
+  };
 
   const handleSubmit = () => {
     const chosen = poItems.filter((i) => i.selected && i.qty > 0);
     if (!poKode.trim()) return toast.error("Kode PO wajib diisi");
-    if (isSo && selectedSos.length === 0)
-      return toast.error("Pilih minimal satu SO terlebih dahulu");
-    if (isSo && loadingSoIds.length > 0)
-      return toast.error("Tunggu, item SO sedang dimuat...");
-    if (isSo && !isEdit && !soCabangId)
-      return toast.error("Pilih gudang penerima PO");
-    if (poJenis === "reguler" && !isOutstanding && selectedPrs.length === 0)
-      return toast.error("Pilih PR terlebih dahulu");
+    if (loadingSoIds.length > 0 || loadingPrIds.length > 0)
+      return toast.error("Tunggu, item sedang dimuat...");
+    if (hasSoItems && !soCabangId && !overrideMode)
+      return toast.error("Pilih gudang penerima untuk item SO");
     if (chosen.length === 0)
       return toast.error("Tidak ada item terpilih untuk diproses ke PO");
     if (keepsApproval) {
@@ -1126,6 +1231,11 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         return toast.error(
           "Approver tanpa akses harga tidak bisa menambah item baru. Minta purchasing untuk menambah item.",
         );
+      // Override moderator: vendor/harga kosong jadi peringatan dari server.
+      if (overrideMode) {
+        void submitEdit([], "moderator");
+        return;
+      }
       if (vendorMode === "single" && !selectedVendor)
         return toast.error("Pilih vendor untuk PO ini.");
       const noVendorItems = chosen.filter((item) => !item.vendor_id);
@@ -1149,6 +1259,11 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
     }
     if (isEdit && !revisionReason.trim())
       return toast.error("Alasan revisi wajib diisi");
+    // Override moderator: vendor/harga kosong jadi peringatan dari server.
+    if (overrideMode) {
+      setIsSignatureOpen(true);
+      return;
+    }
     if (vendorMode === "single" && !selectedVendor)
       return toast.error("Pilih vendor untuk PO ini.");
     const noVendor = chosen.filter((item) => !item.vendor_id);
@@ -1182,7 +1297,8 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
   const submitEdit = async (
     approvalData: any[],
     mode: "revisi" | "approver" | "moderator",
-  ) => {
+    acknowledgeWarnings = false,
+  ): Promise<void> => {
     if (!editPoId) return;
     const headerPayload = {
       po_tanggal: poTanggal,
@@ -1210,7 +1326,14 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         po_estimasi: poEstimasi || null,
         po_payment_term: poPaymentTerm || null,
         po_keterangan: poKeterangan || null,
-        po_pr_referensi: isNonPr ? prReferensi.trim() || null : null,
+        po_pr_referensi: hasFreeItems ? prReferensi.trim() || null : null,
+        // Gudang/lokasi PO: dikirim kalau diganti manual, atau PO belum punya
+        // gudang padahal ada item SO.
+        cabang_id:
+          soCabangId && (cabangTouched || (hasSoItems && !editPo?.cabang_id))
+            ? Number(soCabangId)
+            : null,
+        acknowledge_warnings: acknowledgeWarnings,
         approvals: approvalData,
         items: poItems
           .filter((i) => i.selected && i.qty > 0)
@@ -1230,13 +1353,41 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
             ...itemTaxPayload(i),
           })),
       });
+      if (result.needsConfirmation) {
+        setSubmitting(false);
+        const ok = await confirm({
+          title: `Override moderator — ${result.warnings.length} peringatan`,
+          description: (
+            <span className="block space-y-2 text-left">
+              <span className="block">
+                Perubahan ini melewati batasan berikut. Tetap simpan? Semua
+                peringatan dicatat di Riwayat PO &amp; Riwayat Moderator Edit.
+              </span>
+              <span className="block max-h-72 overflow-y-auto rounded-md border border-warning/40 bg-warning/10 p-2">
+                {result.warnings.map((w, idx) => (
+                  <span
+                    key={idx}
+                    className="block text-[11px] font-semibold text-warning leading-relaxed"
+                  >
+                    • {w}
+                  </span>
+                ))}
+              </span>
+            </span>
+          ),
+          confirmText: "Tetap Simpan",
+          destructive: true,
+        });
+        if (ok) await submitEdit(approvalData, mode, true);
+        return;
+      }
       if (result.success) {
         toast.success(
           mode === "revisi"
             ? `PO berhasil direvisi (Rev. ${result.revision}). Approval diulang dari awal.`
             : `PO berhasil diedit (Rev. ${result.revision}). Approval tidak diulang.`,
         );
-        if ((result as any).warning) toast.warning((result as any).warning);
+        if (result.warning) toast.warning(result.warning);
         router.push(`/po/${editPoId}`);
       } else {
         toast.error(result.error || "Gagal menyimpan revisi PO");
@@ -1312,12 +1463,13 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         po_pph_mode: pphMode,
         po_pph_rate: pphType ? pphRate : 0,
         po_pph_amount: pphType ? pphAmountManual : 0,
-        po_jenis: poJenis,
-        po_pr_referensi: isNonPr ? prReferensi.trim() || undefined : undefined,
+        // Jenis diturunkan dari item (server menghitung ulang).
+        po_jenis: derivedJenis,
+        po_pr_referensi: hasFreeItems ? prReferensi.trim() || undefined : undefined,
         // SO utama + semua SO yang dipilih (server memvalidasi per item).
-        so_id: isSo ? selectedSos[0]?.id : undefined,
-        so_ids: isSo ? selectedSos.map((so) => so.id) : undefined,
-        so_cabang_id: isSo ? Number(soCabangId) : undefined,
+        so_id: hasSoItems ? selectedSos[0]?.id : undefined,
+        so_ids: hasSoItems ? selectedSos.map((so) => so.id) : undefined,
+        so_cabang_id: hasSoItems ? Number(soCabangId) : undefined,
         approvals: approvalData,
         items: poItems
           .filter((i) => i.selected && i.qty > 0)
@@ -1415,11 +1567,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
               {step === 1
                 ? isOutstanding
                   ? "Langkah 1 dari 3 — Item (PO Outstanding)"
-                  : isNonPr
-                  ? "Langkah 1 dari 3 — Pilih Barang (PO Non-PR)"
-                  : isSo
-                    ? "Langkah 1 dari 3 — Pilih SO Reguler"
-                    : "Langkah 1 dari 3 — Pilih Purchase Request"
+                  : "Langkah 1 dari 3 — Pilih Item (PR / SO / Non-PR, bisa dicampur)"
                 : step === 2
                   ? "Langkah 2 dari 3 — Tentukan Vendor & Harga"
                   : "Langkah 3 dari 3 — Isi Informasi PO"}
@@ -1445,7 +1593,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         </Content>
       )}
 
-      {isEdit && (editMode === "moderator" || (editMode === "revisi" && canKeepApproval)) && (
+      {isEdit && (editMode === "moderator" || (editMode === "revisi" && canKeepApproval) || overrideMode) && (
         <Content>
           <div className="rounded-lg border border-border bg-muted/30 px-3 py-2.5 space-y-2">
             {editMode === "revisi" && (
@@ -1470,7 +1618,21 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                   tercatat di Riwayat PO &amp; Riwayat Moderator Edit, PIC +
                   approver mendapat notifikasi.
                   {editPo?.po_status === "closed" &&
-                    " PO ini CLOSED: hanya bisa diedit dengan cara ini, dan item yang dibatalkan terkunci."}
+                    " PO ini CLOSED (ada item yang dibatalkan)."}
+                </span>
+              </p>
+            )}
+            {overrideMode && (
+              <p className="text-[11px] font-semibold text-warning leading-relaxed flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Override moderator aktif.</strong> Tidak ada batasan:
+                  sisa PR/SO, qty diterima, item dibatalkan, status PR/SO/PO,
+                  harga/vendor kosong, dan gudang bisa dilewati. Pelanggaran
+                  ditandai kuning di tabel item, lalu sebelum disimpan
+                  ditampilkan sebagai daftar peringatan untuk dikonfirmasi.
+                  Item yang sudah ada barang diterima tidak dihapus — sisa
+                  qty-nya dibatalkan, supaya stok tetap konsisten.
                 </span>
               </p>
             )}
@@ -1484,10 +1646,11 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
             <History className="h-4 w-4 text-warning shrink-0 mt-0.5" />
             <p className="text-[11px] font-semibold text-warning leading-relaxed">
               Mode revisi PO (akan jadi Rev. {nextRevision}). Semua data bisa
-              diubah, termasuk menambah PR baru beserta itemnya. Setelah
+              diubah, termasuk menambah item dari PR, SO, atau Non-PR. Setelah
               disimpan, alur approval diulang dari awal dan perubahan tercatat
-              di Riwayat PO. Item yang sudah ada barang diterima tidak bisa
-              dihapus dan qty-nya tidak bisa di bawah qty diterima.
+              di Riwayat PO.
+              {!overrideMode &&
+                " Item yang sudah ada barang diterima tidak bisa dihapus dan qty-nya tidak bisa di bawah qty diterima."}
             </p>
           </div>
         </Content>
@@ -1499,7 +1662,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
           {[
             {
               n: 1,
-              label: isFreeItems ? "Pilih Barang" : isSo ? "Pilih SO" : "Pilih PR",
+              label: isOutstanding ? "Pilih Barang" : "Pilih Item",
             },
             { n: 2, label: "Vendor & Harga" },
             { n: 3, label: "Informasi PO" },
@@ -1539,64 +1702,87 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
       {step === 1 && (
         <Content>
           <div className="space-y-4">
-            <div className="space-y-1.5">
-              <Label className="text-[10px] uppercase font-bold text-muted-foreground">
-                Jenis PO
-              </Label>
-              <div className="flex h-10 w-full max-w-2xl overflow-hidden rounded-md border border-input">
-                {(
-                  [
-                    { value: "reguler", label: "Dari PR (Reguler)" },
-                    { value: "non_pr", label: "Non-PR (PR hanya referensi)" },
-                    { value: "so", label: "Dari SO Reguler" },
-                  ] as { value: PoJenis; label: string }[]
-                ).map((opt, i) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => switchPoJenis(opt.value)}
-                    disabled={isEdit && poJenis !== opt.value}
-                    className={cn(
-                      "flex-1 px-3 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                      i > 0 && "border-l border-input",
-                      poJenis === opt.value
-                        ? "bg-primary text-primary-foreground"
-                        : "bg-background text-muted-foreground hover:bg-muted",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
+            {isOutstanding ? (
+              <p className="text-[10px] text-primary font-semibold leading-relaxed">
+                PO Outstanding (import ERP): item bisa ditambah dari master
+                barang atau dihapus (selama belum ada barang diterima).
+                Hubungkan item ke PR dari halaman detail PO. Item yang sudah
+                terhubung ke PR tetap dibatasi sisa PR-nya.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                <Label className="text-[10px] uppercase font-bold text-muted-foreground">
+                  Sumber Item — bisa dicampur dalam satu PO
+                </Label>
+                <div className="flex h-10 w-full max-w-2xl overflow-hidden rounded-md border border-input">
+                  {(
+                    [
+                      { value: "pr", label: "Dari PR" },
+                      { value: "so", label: "Dari SO Reguler" },
+                      { value: "non_pr", label: "Non-PR (Master Barang)" },
+                    ] as { value: PoItemSource; label: string }[]
+                  ).map((opt, i) => {
+                    const count = sourceCount(opt.value);
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setSourceTab(opt.value)}
+                        className={cn(
+                          "flex flex-1 items-center justify-center gap-1.5 px-3 text-xs font-bold transition-colors",
+                          i > 0 && "border-l border-input",
+                          sourceTab === opt.value
+                            ? "bg-primary text-primary-foreground"
+                            : "bg-background text-muted-foreground hover:bg-muted",
+                        )}
+                      >
+                        {opt.label}
+                        {count > 0 && (
+                          <span
+                            className={cn(
+                              "rounded-full px-1.5 text-[9px] font-black leading-4",
+                              sourceTab === opt.value
+                                ? "bg-primary-foreground text-primary"
+                                : "bg-primary/15 text-primary",
+                            )}
+                          >
+                            {count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+                {sourceTab === "non_pr" && (
+                  <p className="text-[10px] text-muted-foreground font-medium leading-relaxed">
+                    Untuk barang yang PN/satuan belinya beda dengan PR (mis. PR
+                    &quot;Pack of 100m Roll&quot;, dibeli &quot;1m Roll&quot;
+                    x100). Item Non-PR diterima di gudang GMI-JAKARTA, lalu
+                    dikonversi ke PN PR lewat Job Costing. Setelah PO dibuat,
+                    item bisa dihubungkan ke PR WMS dari halaman detail PO.
+                  </p>
+                )}
+                {sourceTab === "so" && (
+                  <p className="text-[10px] text-muted-foreground font-medium leading-relaxed">
+                    Untuk item SO Reguler yang stoknya belum ada. Bisa gabung
+                    beberapa SO. Item SO diterima (Receive Item) di gudang
+                    penerima yang dipilih, lalu dikirim ke customer lewat DO
+                    Reguler dari SO masing-masing. Qty per item dibatasi sisa
+                    SO-nya yang belum di-PO / dikirim.
+                  </p>
+                )}
+                {sourceTab === "pr" && (
+                  <p className="text-[10px] text-muted-foreground font-medium leading-relaxed">
+                    Item ditarik dari PR WMS yang sudah approved (bisa lebih
+                    dari satu PR). Qty per item dibatasi sisa PR yang belum
+                    di-PO. Item PR diterima di gudang PR / gudang pilihan saat
+                    Receive Item.
+                  </p>
+                )}
               </div>
-              {isOutstanding && (
-                <p className="text-[10px] text-primary font-semibold leading-relaxed">
-                  PO Outstanding (import ERP): item bisa ditambah dari master
-                  barang atau dihapus (selama belum ada barang diterima).
-                  Hubungkan item ke PR dari halaman detail PO. Item yang sudah
-                  terhubung ke PR tetap dibatasi sisa PR-nya.
-                </p>
-              )}
-              {isNonPr && (
-                <p className="text-[10px] text-muted-foreground font-medium leading-relaxed">
-                  Untuk barang yang PN/satuan belinya beda dengan PR (mis. PR
-                  &quot;Pack of 100m Roll&quot;, dibeli &quot;1m Roll&quot;
-                  x100). Barang diterima di gudang GMI-JAKARTA, lalu dikonversi
-                  ke PN PR lewat Job Costing. Setelah PO dibuat, item bisa
-                  dihubungkan ke PR WMS dari halaman detail PO.
-                </p>
-              )}
-              {isSo && (
-                <p className="text-[10px] text-muted-foreground font-medium leading-relaxed">
-                  Untuk item SO Reguler yang stoknya belum ada. Bisa gabung
-                  beberapa SO dalam satu PO. Barang diterima (Receive Item) di
-                  gudang penerima yang dipilih, lalu dikirim ke customer lewat
-                  DO Reguler dari SO masing-masing. Qty per item dibatasi sisa
-                  SO-nya yang belum di-PO / dikirim.
-                </p>
-              )}
-            </div>
+            )}
 
-            {isSo ? (
+            {!isOutstanding && sourceTab === "so" ? (
               <>
                 <div className="space-y-1.5">
                   <Label className="text-[10px] uppercase font-bold text-muted-foreground">
@@ -1641,9 +1827,11 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                         <CommandList>
                           {soResults.length === 0 ? (
                             <CommandEmpty>
-                              {debouncedSoSearch
-                                ? "Tidak ada SO open/partial yang cocok."
-                                : "Tidak ada SO open/partial."}
+                              {overrideMode
+                                ? "Tidak ada SO yang cocok."
+                                : debouncedSoSearch
+                                  ? "Tidak ada SO open/partial yang cocok."
+                                  : "Tidak ada SO open/partial."}
                             </CommandEmpty>
                           ) : (
                             soResults.map((so) => {
@@ -1855,8 +2043,11 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                   </Label>
                   <Select
                     value={soCabangId}
-                    onValueChange={setSoCabangId}
-                    disabled={isEdit}
+                    onValueChange={(v) => {
+                      setSoCabangId(v);
+                      setCabangTouched(true);
+                    }}
+                    disabled={isEdit && !overrideMode && Boolean(editPo?.cabang_id)}
                   >
                     <SelectTrigger className="h-10 w-full font-bold text-xs uppercase">
                       <SelectValue placeholder="Pilih gudang penerima..." />
@@ -1870,34 +2061,20 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                     </SelectContent>
                   </Select>
                   <p className="text-[10px] text-muted-foreground font-medium">
-                    {isEdit
+                    {isEdit && !overrideMode && editPo?.cabang_id
                       ? "Gudang penerima PO tidak bisa diubah saat edit."
-                      : "Default gudang Anda. Receive Item PO ini dikunci ke gudang ini."}
+                      : overrideMode && editPo?.cabang_id
+                        ? "Override moderator: gudang bisa diganti. RI item SO berikutnya dikunci ke gudang baru."
+                        : "Default gudang Anda. Receive Item item SO dikunci ke gudang ini."}
                   </p>
                 </div>
-
-                <div className="flex justify-end pt-2">
-                  <Button
-                    className="gap-2 font-bold text-xs uppercase"
-                    disabled={
-                      selectedSos.length === 0 ||
-                      loadingSoIds.length > 0 ||
-                      !poItems.some((i) => i.selected) ||
-                      (!isEdit && !soCabangId)
-                    }
-                    onClick={() => setStep(2)}
-                  >
-                    Lanjut ke Vendor & Harga{" "}
-                    <ChevronRight className="h-4 w-4" />
-                  </Button>
-                </div>
               </>
-            ) : isFreeItems ? (
+            ) : isOutstanding || sourceTab === "non_pr" ? (
               <>
-                {isNonPr && (
+                {!isOutstanding && (
                   <div className="space-y-1.5">
                     <Label className="text-[10px] uppercase font-bold text-muted-foreground">
-                      Referensi PR
+                      Referensi PR (item Non-PR)
                     </Label>
                     <Input
                       value={prReferensi}
@@ -1973,9 +2150,12 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                   </Popover>
                 </div>
 
-                {poItems.length > 0 && (
+                {poItems.some(
+                  (i) => isOutstanding || poItemSource(i) === "non_pr",
+                ) && (
                   <div className="rounded-lg border border-border divide-y divide-border">
-                    {poItems.map((item, idx) => (
+                    {poItems.map((item, idx) =>
+                      !isOutstanding && poItemSource(item) !== "non_pr" ? null : (
                       <div
                         key={item.po_item_id ?? `new-${item.part_id}`}
                         className="flex items-center gap-3 px-3 py-2"
@@ -2014,20 +2194,10 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                           Hapus
                         </Button>
                       </div>
-                    ))}
+                      ),
+                    )}
                   </div>
                 )}
-
-                <div className="flex justify-end pt-2">
-                  <Button
-                    className="gap-2 font-bold text-xs uppercase"
-                    disabled={poItems.length === 0}
-                    onClick={() => setStep(2)}
-                  >
-                    Lanjut ke Vendor & Harga{" "}
-                    <ChevronRight className="h-4 w-4" />
-                  </Button>
-                </div>
               </>
             ) : (
               <>
@@ -2077,7 +2247,9 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                           </div>
                         ) : prs.length === 0 ? (
                           <CommandEmpty>
-                            Tidak ada PR approved yang tersedia.
+                            {overrideMode
+                              ? "Tidak ada PR yang cocok."
+                              : "Tidak ada PR approved yang tersedia."}
                           </CommandEmpty>
                         ) : (
                           prs.map((pr) => {
@@ -2314,28 +2486,57 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                   </div>
                 )}
 
-                <div className="flex items-center justify-end gap-3 pt-2">
-                  {prStep1Blocker && (
-                    <p className="text-[10px] font-medium text-muted-foreground flex items-center gap-1.5">
-                      {loadingPrIds.length > 0 ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <AlertCircle className="h-3.5 w-3.5" />
-                      )}
-                      {prStep1Blocker}
-                    </p>
-                  )}
-                  <Button
-                    className="gap-2 font-bold text-xs uppercase"
-                    disabled={Boolean(prStep1Blocker)}
-                    onClick={() => setStep(2)}
-                  >
-                    Lanjut ke Vendor & Harga{" "}
-                    <ChevronRight className="h-4 w-4" />
-                  </Button>
-                </div>
               </>
             )}
+
+            {/* Ringkasan sumber item + lanjut (semua tab) */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+              <div className="space-y-0.5">
+                <p className="text-[10px] font-bold uppercase text-muted-foreground">
+                  {chosenItems.length} item terpilih
+                  {!isOutstanding && chosenItems.length > 0 && (
+                    <>
+                      {" "}
+                      —{" "}
+                      {(["pr", "so", "non_pr"] as PoItemSource[])
+                        .filter((src) => sourceCount(src) > 0)
+                        .map((src) => `${PO_ITEM_SOURCE_LABEL[src]} ${sourceCount(src)}`)
+                        .join(" · ")}
+                    </>
+                  )}
+                </p>
+                {!isOutstanding && chosenItems.length > 0 && (
+                  <p className="text-[10px] font-medium text-muted-foreground">
+                    Jenis PO:{" "}
+                    <span className="font-bold text-foreground">
+                      {PO_JENIS_LABEL[derivedJenis]}
+                    </span>
+                    {derivedJenis === "campuran" &&
+                      " — gudang Receive Item dikunci per item (SO → gudang penerima, Non-PR → GMI-JAKARTA, PR bebas)."}
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center gap-3">
+                {step1Blocker && (
+                  <p className="text-[10px] font-medium text-muted-foreground flex items-center gap-1.5">
+                    {loadingPrIds.length > 0 || loadingSoIds.length > 0 ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <AlertCircle className="h-3.5 w-3.5" />
+                    )}
+                    {step1Blocker}
+                  </p>
+                )}
+                <Button
+                  className="gap-2 font-bold text-xs uppercase"
+                  disabled={Boolean(step1Blocker)}
+                  onClick={() => setStep(2)}
+                >
+                  Lanjut ke Vendor & Harga{" "}
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+              </div>
+            </div>
           </div>
         </Content>
       )}
@@ -2353,13 +2554,15 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
               </div>
               <div className="flex items-center gap-1.5 text-[10px] font-bold text-muted-foreground uppercase flex-wrap justify-end">
                 <FileText className="h-3.5 w-3.5" />
-                {isOutstanding
-                  ? "PO Outstanding"
-                  : isNonPr
-                  ? `Non-PR${prReferensi.trim() ? ` — ${prReferensi.trim()}` : ""}`
-                  : isSo
-                    ? `SO ${selectedSos.map((so) => so.so_kode).join(", ")}`
-                    : selectedPrs.map((pr) => pr.pr_kode).join(", ")}
+                {sourceSummary}
+                {!isOutstanding && derivedJenis === "campuran" && (
+                  <Badge
+                    variant="outline"
+                    className="h-4 px-1 text-[8px] font-bold uppercase border-primary/40 text-primary"
+                  >
+                    Campuran
+                  </Badge>
+                )}
               </div>
             </div>
           </Content>
@@ -2487,7 +2690,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                     />
                   </TableHead>
                   <TableHead className="text-[9px] font-black uppercase text-muted-foreground w-24">
-                    {isSo ? "SO Asal" : "PR Asal"}
+                    Sumber
                   </TableHead>
                   <TableHead className="text-[9px] font-black uppercase text-muted-foreground w-28">
                     Part No.
@@ -2516,19 +2719,22 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
               <TableBody>
                 {poItems.map((item, idx) => {
                   // Item yang dibatalkan terkunci (nilai dipertahankan server).
-                  const locked = (item.qty_cancelled || 0) > 0;
+                  // Override moderator: tetap bisa diubah (peringatan).
+                  const locked = !overrideMode && (item.qty_cancelled || 0) > 0;
+                  const warns = rowWarnings(item);
                   return (
                     <TableRow
                       key={idx}
                       className={cn(
                         "border-b border-border/50 hover:bg-muted/20",
                         (!item.selected || locked) && "opacity-50",
+                        warns.length > 0 && "bg-warning/5",
                       )}
                     >
                       <TableCell className="pl-4 py-3 align-top">
                         <Checkbox
                           checked={item.selected}
-                          disabled={item.remaining <= 0 || locked}
+                          disabled={!overrideMode && (item.remaining <= 0 || locked)}
                           onCheckedChange={(v) =>
                             toggleItemSelected(idx, Boolean(v))
                           }
@@ -2558,9 +2764,9 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                         <div className="flex flex-col items-center gap-0.5">
                           <Input
                             type="number"
-                            min={item.qty_received || 0}
+                            min={overrideMode ? 0 : item.qty_received || 0}
                             max={
-                              Number.isFinite(item.remaining)
+                              !overrideMode && Number.isFinite(item.remaining)
                                 ? item.remaining
                                 : undefined
                             }
@@ -2581,11 +2787,20 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                               Diterima {item.qty_received}
                             </span>
                           )}
-                          {locked && (
+                          {(item.qty_cancelled || 0) > 0 && (
                             <span className="text-[9px] font-bold text-destructive">
-                              Dibatalkan {item.qty_cancelled} · terkunci
+                              Dibatalkan {item.qty_cancelled}
+                              {locked ? " · terkunci" : ""}
                             </span>
                           )}
+                          {warns.map((w) => (
+                            <span
+                              key={w}
+                              className="text-[9px] font-bold text-warning"
+                            >
+                              ⚠ {w}
+                            </span>
+                          ))}
                         </div>
                       </TableCell>
                       <TableCell className="py-2 pr-4 align-middle">
@@ -2791,15 +3006,40 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                 </Label>
                 <div className="flex items-center gap-2">
                   <Building2 className="w-4 h-4 text-muted-foreground" />
+                  {overrideMode ? (
+                    <Select
+                      value={soCabangId}
+                      onValueChange={(v) => {
+                        setSoCabangId(v);
+                        setCabangTouched(true);
+                      }}
+                    >
+                      <SelectTrigger className="h-10 w-full font-bold text-sm">
+                        <SelectValue placeholder="Pilih lokasi / gudang PO..." />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {cabangOptions.map((c) => (
+                          <SelectItem key={c.id} value={String(c.id)}>
+                            {c.nama_cabang}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
                   <div className="flex h-10 w-full items-center rounded-md border border-border bg-muted/40 px-3 py-2 text-sm font-semibold text-foreground">
                     {(isEdit
-                      ? editPo?.cabang?.nama_cabang
-                      : isSo
+                      ? editPo?.cabang?.nama_cabang ||
+                        cabangOptions.find((c) => String(c.id) === soCabangId)
+                          ?.nama_cabang
+                      : hasSoItems
                         ? cabangOptions.find(
                             (c) => String(c.id) === soCabangId,
                           )?.nama_cabang
-                        : userProfile?.cabang?.nama_cabang) || "-"}
+                        : hasPrItems
+                          ? `Mengikuti PR${selectedPrs[0]?.cabang?.nama_cabang ? ` (${selectedPrs[0].cabang.nama_cabang})` : ""}`
+                          : userProfile?.cabang?.nama_cabang) || "-"}
                   </div>
+                  )}
                 </div>
               </div>
 
@@ -3259,24 +3499,19 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
             {/* Summary */}
             <div className="p-4 bg-muted/40 border border-border rounded-xl space-y-2">
               <div className="flex items-center justify-between text-[10px] font-bold uppercase text-muted-foreground">
-                <span>
-                  {isFreeItems ? "Jenis PO" : isSo ? "Sumber SO" : "Sumber PR"}
-                </span>
+                <span>Sumber Item</span>
                 <span className="text-foreground font-mono text-right">
-                  {isOutstanding
-                    ? "PO Outstanding"
-                    : isNonPr
-                    ? `Non-PR${prReferensi.trim() ? ` — Ref: ${prReferensi.trim()}` : ""}`
-                    : isSo
-                      ? selectedSos
-                          .map(
-                            (so) =>
-                              `${so.so_kode} — ${so.customer?.customer_name || ""}`,
-                          )
-                          .join(" · ") || "-"
-                      : selectedPrs.map((pr) => pr.pr_kode).join(", ")}
+                  {sourceSummary}
                 </span>
               </div>
+              {!isOutstanding && (
+                <div className="flex items-center justify-between text-[10px] font-bold uppercase text-muted-foreground">
+                  <span>Jenis PO</span>
+                  <span className="text-foreground">
+                    {PO_JENIS_LABEL[derivedJenis]}
+                  </span>
+                </div>
+              )}
               <div className="flex items-center justify-between text-[10px] font-bold uppercase text-muted-foreground">
                 <span>Jumlah Item</span>
                 <span className="text-foreground">

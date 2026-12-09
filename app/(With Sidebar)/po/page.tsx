@@ -728,7 +728,27 @@ export default function POListPage() {
                   po.cabang?.nama_cabang ||
                   "-"}
               </div>
-              {po.po_jenis === "so" ? (
+              {po.po_jenis === "campuran" ? (
+                <div className="flex items-center gap-1 text-[9px] text-muted-foreground font-mono flex-wrap">
+                  <Badge
+                    variant="outline"
+                    className="h-4 px-1 text-[8px] font-bold uppercase border-primary/40 text-primary"
+                  >
+                    Campuran
+                  </Badge>
+                  {[
+                    pr?.pr_kode,
+                    ...poSoRefs(po).map((so) => so.so_kode),
+                    po.po_pr_referensi,
+                  ]
+                    .filter(Boolean)
+                    .map((ref, i) => (
+                      <span key={`${ref}-${i}`} className="truncate max-w-32">
+                        {ref}
+                      </span>
+                    ))}
+                </div>
+              ) : po.po_jenis === "so" ? (
                 <div className="flex items-center gap-1 text-[9px] text-muted-foreground font-mono">
                   <Badge
                     variant="outline"

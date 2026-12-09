@@ -199,6 +199,16 @@ function RevisionEntry({ rev, canViewPrice }: { rev: any; canViewPrice: boolean 
 
         {open && changes && (
           <div className="space-y-3 pt-1">
+            {(changes.override_warnings?.length ?? 0) > 0 && (
+              <Section title="Override Moderator (peringatan yang dikonfirmasi)">
+                <ul className="list-disc pl-4 space-y-0.5 text-[10px] text-warning font-semibold">
+                  {changes.override_warnings!.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+              </Section>
+            )}
+
             {(changes.prs.added.length > 0 || changes.prs.removed.length > 0) && (
               <Section title="Referensi PR">
                 <div className="flex flex-wrap gap-1.5">

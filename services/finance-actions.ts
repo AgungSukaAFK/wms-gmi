@@ -7,7 +7,7 @@ import {
   normalizeDocumentStatus,
   toCompletedIfLegacy,
 } from "@/lib/document-status";
-import { fetchPoItemJcUsage } from "@/lib/po-non-pr";
+import { fetchPoItemJcUsage, isNonPrPoItem } from "@/lib/po-non-pr";
 import { recomputeMrItemsFulfillment } from "@/lib/mr-fulfillment";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
 
@@ -633,7 +633,7 @@ async function validatePoItemMaterials(
   const ids = Array.from(new Set(lines.map((l) => l.po_item_id)));
   const { data: poItems } = await supabase
     .from("po_items")
-    .select("id, po_id, part_id, part_number, qty_received, pos!inner(po_kode, po_jenis)")
+    .select("id, po_id, part_id, part_number, qty_received, pr_item_id, so_item_id, pos!inner(po_kode, po_jenis)")
     .in("id", ids);
   const byId = new Map((poItems || []).map((r: any) => [r.id, r]));
 
@@ -655,8 +655,8 @@ async function validatePoItemMaterials(
     const poItem: any = byId.get(line.po_item_id);
     if (!poItem) return { error: "Item PO referensi bahan tidak ditemukan." };
     const po = Array.isArray(poItem.pos) ? poItem.pos[0] : poItem.pos;
-    if (po?.po_jenis !== "non_pr") {
-      return { error: `PO ${po?.po_kode || ""} bukan PO Non-PR.` };
+    if (!isNonPrPoItem(po, poItem)) {
+      return { error: `Item ${poItem.part_number} (PO ${po?.po_kode || ""}) bukan item Non-PR.` };
     }
     if (poItem.part_id !== line.part_id) {
       return {

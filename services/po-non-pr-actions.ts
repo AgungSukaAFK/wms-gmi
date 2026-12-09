@@ -7,6 +7,7 @@ import {
   fetchPrItemConvertedQty,
 } from "@/lib/pr-po-coverage";
 import { applyPrCompletionStatus } from "@/lib/procurement-status";
+import { isNonPrPoItem } from "@/lib/po-non-pr";
 
 // "Hubungkan ke PR" untuk item PO Non-PR (escape plan, lihat
 // supabase/migrations/20261006100000_po_non_pr_and_jc_link.sql). Relasi
@@ -57,13 +58,13 @@ export async function linkPoItemToPrItem(data: {
 
   const { data: poItem } = await supabase
     .from("po_items")
-    .select("id, po_id, part_number, pos!inner(po_kode, po_jenis, po_status)")
+    .select("id, po_id, part_number, pr_item_id, so_item_id, pos!inner(po_kode, po_jenis, po_status)")
     .eq("id", data.po_item_id)
     .maybeSingle();
   if (!poItem) return { error: "Item PO tidak ditemukan." };
   const po: any = Array.isArray(poItem.pos) ? poItem.pos[0] : poItem.pos;
-  if (po?.po_jenis !== "non_pr") {
-    return { error: "Hubungkan ke PR hanya untuk PO Non-PR." };
+  if (!isNonPrPoItem(po, poItem)) {
+    return { error: "Hubungkan ke PR hanya untuk item Non-PR." };
   }
   if (po?.po_status === "rejected") {
     return { error: "PO sudah ditolak, tidak bisa dihubungkan ke PR." };

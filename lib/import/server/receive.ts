@@ -3,7 +3,7 @@ import type { ImportRowResult } from "../types";
 import { createReceive } from "@/services/procurement-actions";
 import { applyReceiveCompletion } from "@/lib/receive-posting";
 import { fetchPoItemPendingReceiveQty } from "@/lib/procurement-status";
-import { resolveNonPrReceiveCabang } from "@/lib/po-non-pr";
+import { poItemReceiveLock, resolveNonPrReceiveCabang } from "@/lib/po-non-pr";
 import { type ImportHandler, codeVariants, fail, fetchAll, fetchIn, groupRows, keyOf, loadCabang, looseKey, num, ok, savedErr, str } from "./common";
 
 type Alloc = { po_item_id: number; qty: number; cabang_id: number; row: number };
@@ -28,7 +28,7 @@ export const receiveHandler: ImportHandler = {
     const riExists = new Set(existingRi.map((r) => keyOf(r.ri_kode)));
     const poByCode = new Map<string, any>(poRows.map((p) => [keyOf(p.po_kode), p]));
     const poItems = await fetchIn<any>(poRows.map((p) => p.id), (ids) =>
-      supabase.from("po_items").select("id, po_id, part_id, part_number, part_name, satuan, qty, qty_received, mr_id").in("po_id", ids).order("id"),
+      supabase.from("po_items").select("id, po_id, part_id, part_number, part_name, satuan, qty, qty_received, mr_id, pr_item_id, so_item_id").in("po_id", ids).order("id"),
     );
     const pending = await fetchPoItemPendingReceiveQty(supabase, poItems.map((i) => i.id));
     const allocated = new Map<number, number>();
@@ -67,17 +67,20 @@ export const receiveHandler: ImportHandler = {
           rowRes.push(fail(r.row, gName ? `Gudang “${gName}” tidak ada di master Cabang` : "PO tidak punya gudang; isi Gudang Penerima", code));
           continue;
         }
-        if (po.po_jenis === "so" && g.id !== po.cabang_id) {
-          rowRes.push(fail(r.row, `Barang PO dari SO wajib diterima di gudang PO (${cabang.byId.get(po.cabang_id)?.nama_cabang || "-"})`, code));
-          continue;
-        }
-        if (po.po_jenis === "non_pr" && (!nonPr || g.id !== nonPr.id)) {
-          rowRes.push(fail(r.row, `Barang PO Non-PR wajib diterima di ${nonPr?.nama_cabang || "GMI-JAKARTA"}`, code));
-          continue;
-        }
         const cands = items.filter((i) => looseKey(i.part_number) === looseKey(pn));
         if (!cands.length) {
           rowRes.push(fail(r.row, `Part ${pn} tidak ada di PO ${po.po_kode}`, code));
+          continue;
+        }
+        // Gudang dikunci per item (PO campuran): item SO -> gudang PO, item
+        // Non-PR -> GMI-JAKARTA.
+        const locks = new Set(cands.map((i) => poItemReceiveLock(po, i)));
+        if (locks.has("so") && g.id !== po.cabang_id) {
+          rowRes.push(fail(r.row, `Barang PO dari SO wajib diterima di gudang PO (${cabang.byId.get(po.cabang_id)?.nama_cabang || "-"})`, code));
+          continue;
+        }
+        if (locks.has("non_pr") && (!nonPr || g.id !== nonPr.id)) {
+          rowRes.push(fail(r.row, `Barang PO Non-PR wajib diterima di ${nonPr?.nama_cabang || "GMI-JAKARTA"}`, code));
           continue;
         }
         const totalSisa = cands.reduce((a, i) => a + Math.max(0, sisaOf(i)), 0);

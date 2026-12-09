@@ -449,7 +449,11 @@ export default function ReceiveItemPage() {
             ? "Outstanding"
             : po.po_jenis === "non_pr"
               ? "Non-PR"
-              : "Reguler"
+              : po.po_jenis === "so"
+                ? "SO"
+                : po.po_jenis === "campuran"
+                  ? "Campuran"
+                  : "Reguler"
           : "-",
         VENDOR: one(poItem?.vendors)?.vendor_name || "-",
         "KODE PR":

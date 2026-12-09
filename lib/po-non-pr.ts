@@ -4,13 +4,49 @@
 // lewat Job Costing). Lihat supabase/migrations/20261006100000_po_non_pr_and_jc_link.sql.
 
 // "so": PO dari SO Reguler (lihat lib/so-reguler.ts).
-export type PoJenis = "reguler" | "non_pr" | "so";
+// "campuran": item dari lebih dari satu sumber (PR + Non-PR + SO) dalam satu
+// PO (2026-12-10, migration 20261210100000_po_jenis_campuran.sql).
+export type PoJenis = "reguler" | "non_pr" | "so" | "campuran";
 
 export const PO_JENIS_LABEL: Record<PoJenis, string> = {
   reguler: "Reguler",
   non_pr: "Non-PR",
   so: "Dari SO",
+  campuran: "Campuran",
 };
+
+// Sumber satu item PO. Sumber kebenaran = kolom item, bukan pos.po_jenis.
+export type PoItemSource = "pr" | "so" | "non_pr";
+
+export const PO_ITEM_SOURCE_LABEL: Record<PoItemSource, string> = {
+  pr: "PR",
+  so: "SO",
+  non_pr: "Non-PR",
+};
+
+type ItemSourceFields = {
+  pr_item_id?: number | null;
+  so_item_id?: number | null;
+};
+
+export function poItemSource(item: ItemSourceFields): PoItemSource {
+  if (item.so_item_id) return "so";
+  if (item.pr_item_id) return "pr";
+  return "non_pr";
+}
+
+/**
+ * po_jenis diturunkan dari item: satu sumber -> jenis lama (reguler / so /
+ * non_pr, semua alur lama tetap sama), lebih dari satu -> 'campuran'.
+ */
+export function derivePoJenis(items: ItemSourceFields[]): PoJenis {
+  const sources = new Set(items.map(poItemSource));
+  if (sources.size > 1) return "campuran";
+  const only = sources.values().next().value as PoItemSource | undefined;
+  if (only === "so") return "so";
+  if (only === "non_pr") return "non_pr";
+  return "reguler";
+}
 
 export function isSoPo(po: { po_jenis?: string | null } | null | undefined) {
   return po?.po_jenis === "so";
@@ -18,6 +54,40 @@ export function isSoPo(po: { po_jenis?: string | null } | null | undefined) {
 
 export function isNonPrPo(po: { po_jenis?: string | null } | null | undefined) {
   return po?.po_jenis === "non_pr";
+}
+
+export function isCampuranPo(po: { po_jenis?: string | null } | null | undefined) {
+  return po?.po_jenis === "campuran";
+}
+
+/** PO yang (mungkin) berisi item Non-PR: Non-PR murni atau campuran. */
+export function poHasNonPrItems(po: { po_jenis?: string | null } | null | undefined) {
+  return po?.po_jenis === "non_pr" || po?.po_jenis === "campuran";
+}
+
+/**
+ * Item Non-PR "sungguhan" (bahan Job Costing, gudang dikunci GMI-JAKARTA,
+ * bisa Hubungkan ke PR): item tanpa PR & SO di PO Non-PR / campuran. Item
+ * PO Outstanding (jenis reguler) yang belum terhubung PR bukan Non-PR.
+ */
+export function isNonPrPoItem(
+  po: { po_jenis?: string | null } | null | undefined,
+  item: ItemSourceFields,
+) {
+  return poHasNonPrItems(po) && poItemSource(item) === "non_pr";
+}
+
+/**
+ * Kunci gudang penerima RI per item: item SO -> gudang penerima PO
+ * (pos.cabang_id), item Non-PR -> GMI-JAKARTA, lainnya bebas.
+ */
+export function poItemReceiveLock(
+  po: { po_jenis?: string | null } | null | undefined,
+  item: ItemSourceFields,
+): "so" | "non_pr" | null {
+  if (item.so_item_id || po?.po_jenis === "so") return "so";
+  if (isNonPrPoItem(po, item)) return "non_pr";
+  return null;
 }
 
 // Gudang penerima RI untuk PO Non-PR (dikunci, keputusan user 2026-10-06:

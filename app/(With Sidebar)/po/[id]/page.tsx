@@ -85,6 +85,7 @@ import { PoNonPrPanel } from "@/components/po/po-non-pr-panel";
 import { PoOutstandingPanel } from "@/components/po/po-outstanding-panel";
 import { StatusBadge } from "@/components/status-badge";
 import { poSoRefs } from "@/lib/so-reguler";
+import { isNonPrPoItem, poHasNonPrItems } from "@/lib/po-non-pr";
 
 const STATUS_LABELS = PO_STATUS_LABELS;
 
@@ -766,13 +767,19 @@ export default function PODetailPage({
         </Content>
       )}
 
-      {po?.po_jenis === "non_pr" && (
-        <Content title="PO Non-PR — Job Costing & Link PR">
+      {poHasNonPrItems(po) && poItems.some((i: any) => isNonPrPoItem(po, i)) && (
+        <Content
+          title={
+            po.po_jenis === "campuran"
+              ? "Item Non-PR — Job Costing & Link PR"
+              : "PO Non-PR — Job Costing & Link PR"
+          }
+        >
           <PoNonPrPanel
             poId={Number(poId)}
             poStatus={po.po_status}
             prReferensi={po.po_pr_referensi}
-            items={poItems}
+            items={poItems.filter((i: any) => isNonPrPoItem(po, i))}
             canLink={canViewPrice || isModerator}
             isModerator={isModerator}
           />
@@ -791,7 +798,8 @@ export default function PODetailPage({
         </Content>
       )}
 
-      {po?.po_jenis === "so" && (
+      {(po?.po_jenis === "so" ||
+        (po?.po_jenis === "campuran" && poSoRefs(po).length > 0)) && (
         <Content title="Referensi SO Reguler">
           <div className="flex flex-wrap items-center gap-2">
             {poSoRefs(po).length > 0 ? (
@@ -809,14 +817,17 @@ export default function PODetailPage({
               <span className="text-xs text-muted-foreground italic">-</span>
             )}
             <span className="text-[10px] text-muted-foreground font-medium">
-              Diterima di gudang {po.cabang?.nama_cabang || "-"}, lalu dikirim
-              ke customer lewat DO Reguler dari SO masing-masing item.
+              {po.po_jenis === "campuran" ? "Item SO d" : "D"}iterima di gudang{" "}
+              {po.cabang?.nama_cabang || "-"}, lalu dikirim ke customer lewat DO
+              Reguler dari SO masing-masing item.
             </span>
           </div>
         </Content>
       )}
 
-      {po?.po_jenis !== "non_pr" && po?.po_jenis !== "so" && (
+      {po?.po_jenis !== "non_pr" &&
+        po?.po_jenis !== "so" &&
+        (po?.po_jenis !== "campuran" || linkedPrs.length > 0) && (
       <Content title="Referensi Purchase Request">
         <div className="flex flex-wrap items-center gap-2">
           {linkedPrs.length > 0 ? (
