@@ -135,6 +135,8 @@ interface POItem {
   // yang sudah diterima (batas bawah qty, item tidak bisa dihapus bila > 0).
   po_item_id?: number | null;
   qty_received?: number;
+  // Qty item yang sudah dibatalkan (PO CLOSED). > 0 = baris terkunci.
+  qty_cancelled?: number;
 }
 
 const PAYMENT_TERM_PRESETS = [
@@ -256,11 +258,20 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
   const [revisionReason, setRevisionReason] = useState("");
   // "revisi" = purchasing/moderator (approval diulang); "approver" = approver
   // PO mengedit sebelum ada RI (approval tetap). Lihat getPoEditAccess.
-  const [editMode, setEditMode] = useState<"revisi" | "approver" | null>(null);
+  // "moderator" = moderator mengedit tanpa approval ulang (wajib untuk PO
+  // CLOSED, opsional lewat keepApproval untuk PO lain).
+  const [editMode, setEditMode] = useState<"revisi" | "approver" | "moderator" | null>(null);
+  const [canKeepApproval, setCanKeepApproval] = useState(false);
+  const [keepApproval, setKeepApproval] = useState(false);
   const [editDeniedReason, setEditDeniedReason] = useState<string | null>(null);
   // Approver tanpa akses harga: harga/pajak/diskon/ongkir terkunci.
   const [priceLocked, setPriceLocked] = useState(false);
   const isApproverEdit = isEdit && editMode === "approver";
+  // Edit moderator tanpa approval ulang.
+  const isModeratorKeepEdit =
+    isEdit && (editMode === "moderator" || (editMode === "revisi" && keepApproval));
+  // Approval tidak diulang -> tanpa pilih template & TTD.
+  const keepsApproval = isApproverEdit || isModeratorKeepEdit;
   // Item PO asli — dipakai ulang kalau PR asal dilepas lalu dipilih lagi,
   // supaya item lama tidak berubah jadi item baru (hapus + insert).
   const [editExistingItems, setEditExistingItems] = useState<any[]>([]);
@@ -520,6 +531,8 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
       if (isEdit && editPoId) {
         const access = await getPoEditAccess(editPoId);
         setEditMode(access.mode);
+        setCanKeepApproval(Boolean(access.canKeepApproval));
+        setKeepApproval(access.mode === "moderator");
         setPriceLocked(access.mode === "approver" && access.priceLocked);
         setEditDeniedReason(access.reason ?? null);
         setCanViewPrice(access.mode !== null && !access.priceLocked);
@@ -708,6 +721,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
     ...base,
     po_item_id: existing.id,
     qty_received: Number(existing.qty_received) || 0,
+    qty_cancelled: Number(existing.qty_cancelled) || 0,
     selected: true,
     qty: Number(existing.qty) || 0,
     harga: Number(existing.harga) || 0,
@@ -738,6 +752,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
     ...itemTaxFields(existing),
     po_item_id: existing.id,
     qty_received: Number(existing.qty_received) || 0,
+    qty_cancelled: Number(existing.qty_cancelled) || 0,
   });
 
   const loadEditPo = async (poId: number) => {
@@ -757,7 +772,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
       const { data: rows } = await supabase
         .from("po_items")
         .select(
-          "id, part_id, part_number, part_name, satuan, qty, qty_received, harga, vendor_id, mr_id, pr_item_id, so_item_id, item_ppn_rate, item_pph_type, item_pph_rate, vendors(id, vendor_name, vendor_no), pr_items(id, pr_id, prs(pr_kode))",
+          "id, part_id, part_number, part_name, satuan, qty, qty_received, qty_cancelled, harga, vendor_id, mr_id, pr_item_id, so_item_id, item_ppn_rate, item_pph_type, item_pph_rate, vendors(id, vendor_name, vendor_no), pr_items(id, pr_id, prs(pr_kode))",
         )
         .eq("po_id", poId)
         .order("id");
@@ -1104,8 +1119,8 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
       return toast.error("Pilih PR terlebih dahulu");
     if (chosen.length === 0)
       return toast.error("Tidak ada item terpilih untuk diproses ke PO");
-    if (isApproverEdit) {
-      // Edit approver: approval tidak diulang -> tanpa template & TTD.
+    if (keepsApproval) {
+      // Edit approver / moderator: approval tidak diulang -> tanpa template & TTD.
       if (!revisionReason.trim()) return toast.error("Alasan edit wajib diisi");
       if (priceLocked && chosen.some((i) => !i.po_item_id))
         return toast.error(
@@ -1119,7 +1134,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
           `Vendor wajib diisi untuk: ${noVendorItems.map((i) => i.part_number).join(", ")}`,
         );
       }
-      void submitEdit([], "approver");
+      void submitEdit([], isApproverEdit ? "approver" : "moderator");
       return;
     }
     if (!selectedTemplateId) return toast.error("Pilih Alur Approval");
@@ -1164,7 +1179,10 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
 
   // Simpan Edit/Revisi PO. mode "approver": approval tidak diulang (server
   // memakai approvals dari DB), harga dikunci kalau approver tanpa akses harga.
-  const submitEdit = async (approvalData: any[], mode: "revisi" | "approver") => {
+  const submitEdit = async (
+    approvalData: any[],
+    mode: "revisi" | "approver" | "moderator",
+  ) => {
     if (!editPoId) return;
     const headerPayload = {
       po_tanggal: poTanggal,
@@ -1214,10 +1232,11 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
       });
       if (result.success) {
         toast.success(
-          mode === "approver"
-            ? `PO berhasil diedit (Rev. ${result.revision}). Approval tidak diulang.`
-            : `PO berhasil direvisi (Rev. ${result.revision}). Approval diulang dari awal.`,
+          mode === "revisi"
+            ? `PO berhasil direvisi (Rev. ${result.revision}). Approval diulang dari awal.`
+            : `PO berhasil diedit (Rev. ${result.revision}). Approval tidak diulang.`,
         );
+        if ((result as any).warning) toast.warning((result as any).warning);
         router.push(`/po/${editPoId}`);
       } else {
         toast.error(result.error || "Gagal menyimpan revisi PO");
@@ -1426,7 +1445,40 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
         </Content>
       )}
 
-      {isEdit && !isApproverEdit && (
+      {isEdit && (editMode === "moderator" || (editMode === "revisi" && canKeepApproval)) && (
+        <Content>
+          <div className="rounded-lg border border-border bg-muted/30 px-3 py-2.5 space-y-2">
+            {editMode === "revisi" && (
+              <label className="flex items-start gap-2 cursor-pointer">
+                <Checkbox
+                  checked={keepApproval}
+                  onCheckedChange={(v) => setKeepApproval(Boolean(v))}
+                  className="mt-0.5"
+                />
+                <span className="text-[11px] font-semibold text-foreground leading-relaxed">
+                  Pertahankan approval (moderator) — status &amp; tanda tangan
+                  approval tidak diulang.
+                </span>
+              </label>
+            )}
+            {isModeratorKeepEdit && (
+              <p className="text-[11px] font-semibold text-primary leading-relaxed flex items-start gap-2">
+                <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>
+                  Edit moderator (akan jadi Rev. {nextRevision}). Semua data bisa
+                  diubah, <strong>approval tidak diulang</strong>. Perubahan
+                  tercatat di Riwayat PO &amp; Riwayat Moderator Edit, PIC +
+                  approver mendapat notifikasi.
+                  {editPo?.po_status === "closed" &&
+                    " PO ini CLOSED: hanya bisa diedit dengan cara ini, dan item yang dibatalkan terkunci."}
+                </span>
+              </p>
+            )}
+          </div>
+        </Content>
+      )}
+
+      {isEdit && !keepsApproval && (
         <Content>
           <div className="rounded-lg border border-warning/40 bg-warning/10 px-3 py-2.5 flex items-start gap-2">
             <History className="h-4 w-4 text-warning shrink-0 mt-0.5" />
@@ -2463,18 +2515,20 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
               </TableHeader>
               <TableBody>
                 {poItems.map((item, idx) => {
+                  // Item yang dibatalkan terkunci (nilai dipertahankan server).
+                  const locked = (item.qty_cancelled || 0) > 0;
                   return (
                     <TableRow
                       key={idx}
                       className={cn(
                         "border-b border-border/50 hover:bg-muted/20",
-                        !item.selected && "opacity-50",
+                        (!item.selected || locked) && "opacity-50",
                       )}
                     >
                       <TableCell className="pl-4 py-3 align-top">
                         <Checkbox
                           checked={item.selected}
-                          disabled={item.remaining <= 0}
+                          disabled={item.remaining <= 0 || locked}
                           onCheckedChange={(v) =>
                             toggleItemSelected(idx, Boolean(v))
                           }
@@ -2510,7 +2564,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                                 ? item.remaining
                                 : undefined
                             }
-                            disabled={!item.selected}
+                            disabled={!item.selected || locked}
                             value={item.qty}
                             onChange={(e) =>
                               updateItemQty(idx, Number(e.target.value) || 0)
@@ -2527,10 +2581,15 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                               Diterima {item.qty_received}
                             </span>
                           )}
+                          {locked && (
+                            <span className="text-[9px] font-bold text-destructive">
+                              Dibatalkan {item.qty_cancelled} · terkunci
+                            </span>
+                          )}
                         </div>
                       </TableCell>
                       <TableCell className="py-2 pr-4 align-middle">
-                        {canViewPrice ? (
+                        {canViewPrice && !locked ? (
                           <PoMoneyInput
                             currency={poCurrency}
                             value={item.harga}
@@ -2540,7 +2599,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                           />
                         ) : (
                           <div className="flex items-center h-8 rounded-md border border-input bg-muted/40 px-2 text-xs font-bold text-muted-foreground uppercase">
-                            Restricted
+                            {canViewPrice ? formatCurrency(item.harga) : "Restricted"}
                           </div>
                         )}
                       </TableCell>
@@ -2558,6 +2617,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                             onSelect={(v) => updateItemVendor(idx, v)}
                             className={cn(
                               item.selected && !item.vendor_id && "border-destructive/60",
+                              locked && "pointer-events-none",
                             )}
                           />
                         </TableCell>
@@ -2567,7 +2627,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                           <PoItemTaxPicker
                             value={itemTaxOf(item)}
                             onChange={(t) => updateItemTax(idx, t)}
-                            disabled={!item.selected || priceLocked}
+                            disabled={!item.selected || priceLocked || locked}
                           />
                         </TableCell>
                       )}
@@ -3060,8 +3120,8 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                 </div>
               )}
 
-              {/* Approval Template (edit approver: approval tetap, tidak dipilih ulang) */}
-              {!isApproverEdit && (
+              {/* Approval Template (edit approver/moderator: approval tetap, tidak dipilih ulang) */}
+              {!keepsApproval && (
               <div className="md:col-span-2 space-y-2">
                 <Label className="text-[11px] font-bold uppercase text-muted-foreground">
                   Alur Approval <span className="text-destructive">*</span>
@@ -3353,7 +3413,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                 disabled={
                   submitting ||
                   !poKode.trim() ||
-                  (!isApproverEdit && !selectedTemplateId) ||
+                  (!keepsApproval && !selectedTemplateId) ||
                   (isEdit && !revisionReason.trim())
                 }
               >
@@ -3365,7 +3425,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
                 ) : (
                   <>
                     <CheckCircle2 className="h-4 w-4" />
-                    {isApproverEdit
+                    {keepsApproval
                       ? `Simpan Edit (Rev. ${nextRevision})`
                       : isEdit
                         ? `Simpan Revisi (Rev. ${nextRevision})`

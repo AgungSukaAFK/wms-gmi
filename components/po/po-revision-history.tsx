@@ -115,8 +115,10 @@ function RevisionEntry({ rev, canViewPrice }: { rev: any; canViewPrice: boolean 
       : rev.revision_kind === "pulih_item"
         ? "Pulih Item"
         : rev.revision_kind === "edit_approver"
-        ? "Edit Approver"
-        : null;
+          ? "Edit Approver"
+          : rev.revision_kind === "edit_moderator"
+            ? "Edit Moderator"
+            : null;
   const prevApprovals: any[] = approvalReset ? rev.snapshot_before?.approvals || [] : [];
   const currency = changes?.totals.currency || "IDR";
   const money = (v: number) =>

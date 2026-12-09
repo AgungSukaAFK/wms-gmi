@@ -24,6 +24,7 @@ import {
   buildPoRevisionSnapshot,
   diffPoRevision,
   flattenPoItems,
+  nextPoRevisionNo,
 } from "@/lib/po-revision";
 import {
   PO_CANCELLABLE_STATUSES,
@@ -57,21 +58,6 @@ function actorRole(roleNames: string[]) {
   if (roleNames.includes("purchasing")) return "purchasing";
   if (roleNames.includes("moderator")) return "moderator";
   return "approver";
-}
-
-/**
- * No. revisi berikutnya. Ambil yang terbesar dari pos.po_revision dan
- * revision_no yang sudah tercatat, supaya insert po_revisions tidak bentrok
- * dengan UNIQUE (po_id, revision_no) kalau counter header pernah tertinggal.
- */
-async function nextPoRevisionNo(supabase: any, po: any): Promise<number> {
-  const { data } = await supabase
-    .from("po_revisions")
-    .select("revision_no")
-    .eq("po_id", po.id)
-    .order("revision_no", { ascending: false })
-    .limit(1);
-  return Math.max(num(po.po_revision), num(data?.[0]?.revision_no)) + 1;
 }
 
 /** Aksi moderator juga muncul di panel "Riwayat Moderator Edit". */
@@ -187,14 +173,24 @@ export async function cancelPoItem(poItemId: number, reason: string) {
     .from("po_item_pr_links")
     .select("id, pr_item_id, qty_pr")
     .eq("po_item_id", poItemId);
+  // RLS menolak tanpa error (0 baris) kalau migration policy belum jalan,
+  // jadi cek jumlah baris yang benar-benar berubah.
+  const linkErrors: string[] = [];
   for (const l of links || []) {
     const scaled = Math.floor(((num(l.qty_pr) * received) / oldQty) * 10000) / 10000;
-    if (scaled > 0) {
-      await supabase.from("po_item_pr_links").update({ qty_pr: scaled }).eq("id", l.id);
-    } else {
-      await supabase.from("po_item_pr_links").delete().eq("id", l.id);
+    const { data: changed, error: linkErr } =
+      scaled > 0
+        ? await supabase
+            .from("po_item_pr_links")
+            .update({ qty_pr: scaled })
+            .eq("id", l.id)
+            .select("id")
+        : await supabase.from("po_item_pr_links").delete().eq("id", l.id).select("id");
+    if (linkErr || !changed || changed.length === 0) {
+      linkErrors.push(linkErr?.message || `link PR #${l.pr_item_id} tidak berubah (izin ditolak)`);
     }
   }
+  if (linkErrors.length > 0) console.error("Gagal menyesuaikan po_item_pr_links:", linkErrors);
 
   const nextRevision = await nextPoRevisionNo(supabase, po);
   const { error: headerErr } = await supabase
@@ -299,9 +295,16 @@ export async function cancelPoItem(poItemId: number, reason: string) {
     success: true,
     cancelledQty: cancelQty,
     warning:
-      historyErrors.length > 0
-        ? `Item dibatalkan, tetapi riwayat gagal dicatat: ${historyErrors.join("; ")}`
-        : undefined,
+      [
+        historyErrors.length > 0
+          ? `Riwayat gagal dicatat: ${historyErrors.join("; ")}.`
+          : "",
+        linkErrors.length > 0
+          ? `Link ke PR (PO Non-PR) gagal disesuaikan: ${linkErrors.join("; ")}. Hubungi moderator.`
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" ") || undefined,
   };
 }
 

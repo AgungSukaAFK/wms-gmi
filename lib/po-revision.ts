@@ -29,6 +29,24 @@ export function flattenPoItems(rows: any[]) {
   });
 }
 
+/**
+ * No. revisi berikutnya. Ambil yang terbesar dari pos.po_revision dan
+ * revision_no yang sudah tercatat, supaya insert po_revisions tidak bentrok
+ * dengan UNIQUE (po_id, revision_no) kalau counter header pernah tertinggal.
+ */
+export async function nextPoRevisionNo(
+  supabase: any,
+  po: { id: number; po_revision?: number | null },
+): Promise<number> {
+  const { data } = await supabase
+    .from("po_revisions")
+    .select("revision_no")
+    .eq("po_id", po.id)
+    .order("revision_no", { ascending: false })
+    .limit(1);
+  return Math.max(Number(po.po_revision) || 0, Number(data?.[0]?.revision_no) || 0) + 1;
+}
+
 export const PO_REVISION_ROLES = ["purchasing", "moderator"] as const;
 
 export function canRevisePO(roleNames: string[]): boolean {

@@ -24,6 +24,7 @@ import {
   canRevisePO,
   diffPoRevision,
   flattenPoItems,
+  nextPoRevisionNo,
   summarizePoRevision,
 } from "@/lib/po-revision";
 import {
@@ -76,7 +77,9 @@ export type PoRevisionPayload = {
   items: PoRevisionItemInput[];
   // "revisi" (default) = purchasing/moderator, approval diulang dari awal.
   // "approver" = approver PO mengedit sebelum ada RI, approval TIDAK diulang.
-  mode?: "revisi" | "approver";
+  // "moderator" = moderator mengedit isi PO lengkap tanpa mengulang approval
+  //   (boleh juga PO CLOSED; item yang dibatalkan terkunci).
+  mode?: "revisi" | "approver" | "moderator";
 };
 
 // Field header yang mengandung harga/pajak -- dikunci untuk edit approver
@@ -133,25 +136,41 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     .map((ur: any) => (Array.isArray(ur.roles) ? ur.roles[0]?.name : ur.roles?.name))
     .filter(Boolean);
   const isApproverMode = payload.mode === "approver";
+  const isModeratorMode = payload.mode === "moderator";
+  // Approval tidak diulang: edit approver & edit moderator.
+  const keepApproval = isApproverMode || isModeratorMode;
   const hasPriceAccess = canRevisePO(roleNames);
+  if (isModeratorMode && !roleNames.includes("moderator")) {
+    return { error: "Hanya moderator yang dapat mengedit PO tanpa mengulang approval." };
+  }
   if (!isApproverMode && !hasPriceAccess) {
     return { error: "Hanya purchasing atau moderator yang dapat mengedit PO." };
   }
   const editorRole = isApproverMode
     ? "approver"
-    : roleNames.includes("purchasing")
-      ? "purchasing"
-      : "moderator";
+    : isModeratorMode
+      ? "moderator"
+      : roleNames.includes("purchasing")
+        ? "purchasing"
+        : "moderator";
 
   const reason = payload.reason?.trim();
   if (!reason) return { error: "Alasan revisi wajib diisi." };
 
   const { data: po } = await supabase.from("pos").select("*").eq("id", poId).single();
   if (!po) return { error: "PO tidak ditemukan." };
-  if (po.po_status === "closed") {
+  // PO CLOSED hanya bisa diedit moderator tanpa mengulang approval: revisi
+  // biasa mengembalikan PO ke open, padahal qty item batal sudah dilepas.
+  if (po.po_status === "closed" && !isModeratorMode) {
     return {
       error:
-        "PO sudah CLOSED (ada item yang dibatalkan), tidak bisa diedit lagi. Item yang masih aktif tetap bisa diterima lewat RI.",
+        "PO sudah CLOSED (ada item yang dibatalkan). Hanya moderator yang bisa mengeditnya, dengan opsi approval tidak diulang.",
+    };
+  }
+  if (isModeratorMode && po.po_status === "rejected") {
+    return {
+      error:
+        "PO rejected tidak bisa diedit tanpa approval ulang. Gunakan revisi biasa (approval diulang) atau Moderator Edit untuk mengubah status approval.",
     };
   }
   if (isApproverMode) {
@@ -189,6 +208,40 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
   const currentItems = flattenPoItems(currentRows || []);
   const currentById = new Map(currentItems.map((i: any) => [i.id, i]));
 
+  // Item yang sudah dibatalkan terkunci: qty-nya = qty diterima dan sisa
+  // batalnya sudah dikembalikan ke PR/SO. Nilainya selalu diambil dari DB
+  // (payload diabaikan, mis. vendor tunggal yang diterapkan ke semua item),
+  // dan kalau tidak terkirim dari form (qty 0) tetap dipertahankan.
+  const lockedIds = new Set<number>(
+    currentItems.filter((i: any) => num(i.qty_cancelled) > 0).map((i: any) => i.id),
+  );
+  for (const id of lockedIds) {
+    const cur: any = currentById.get(id);
+    const locked: PoRevisionItemInput = {
+      po_item_id: id,
+      part_id: cur.part_id,
+      part_number: cur.part_number,
+      part_name: cur.part_name,
+      satuan: cur.satuan,
+      qty: num(cur.qty),
+      harga: num(cur.harga),
+      vendor_id: cur.vendor_id ?? null,
+      mr_id: cur.mr_id ?? null,
+      pr_item_id: cur.pr_item_id ?? null,
+      pr_id: cur.pr_id ?? null,
+      so_item_id: cur.so_item_id ?? null,
+      item_ppn_rate: num(cur.item_ppn_rate),
+      item_pph_type: cur.item_pph_type || null,
+      item_pph_rate: num(cur.item_pph_rate),
+    };
+    const idx = items.findIndex((i) => i.po_item_id === id);
+    if (idx >= 0) items[idx] = locked;
+    else items.push(locked);
+  }
+  if (items.every((i) => i.po_item_id && lockedIds.has(i.po_item_id))) {
+    return { error: "PO harus punya minimal 1 item aktif." };
+  }
+
   if (priceLocked) {
     if (items.some((i) => !i.po_item_id)) {
       return {
@@ -209,7 +262,11 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
 
   // PO Outstanding (import ERP) boleh punya harga 0 apa adanya dari ERP.
   const hargaOk = (h: number) => (po.po_is_outstanding ? h >= 0 : h > 0);
-  const incomplete = items.filter((i) => !i.vendor_id || !hargaOk(i.harga) || !(i.qty > 0));
+  const incomplete = items.filter(
+    (i) =>
+      !(i.po_item_id && lockedIds.has(i.po_item_id)) &&
+      (!i.vendor_id || !hargaOk(i.harga) || !(i.qty > 0)),
+  );
   if (incomplete.length > 0) {
     return {
       error: `Vendor, qty, dan harga wajib diisi untuk semua item: ${incomplete
@@ -438,7 +495,7 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
   // approval. Edit approver: approval & status PO tetap seperti di DB.
   let approvals: any[];
   let newStatus: string;
-  if (isApproverMode) {
+  if (keepApproval) {
     approvals = po.approvals || [];
     newStatus = po.po_status;
   } else {
@@ -520,7 +577,7 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
         (po.po_is_outstanding ? null : po.pr_id))
       : po.pr_id;
 
-  const nextRevision = num(po.po_revision) + 1;
+  const nextRevision = await nextPoRevisionNo(supabase, po);
   const headerPatch: Record<string, any> = {
     po_kode: poKode,
     pr_id: firstPrId,
@@ -565,7 +622,10 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
   // completed kalau penerimaannya sudah penuh. PR sumber (yang mungkin
   // completed) dievaluasi ulang: qty PO yang naik / PO yang kembali open
   // berarti PR belum selesai.
-  if (newStatus === "approved") await syncPoReceiveAndCompletion(supabase, poId);
+  // Edit moderator bisa terjadi di PO completed/closed: qty yang naik
+  // mengembalikan completed -> approved (closed tetap closed).
+  if (["approved", "completed", "closed"].includes(newStatus))
+    await syncPoReceiveAndCompletion(supabase, poId);
   for (const prId of involvedPrIds) {
     await applyPrCompletionStatus(supabase, prId);
   }
@@ -588,12 +648,35 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     changes,
     snapshot_before: snapshotBefore,
     snapshot_after: snapshotAfter,
-    revision_kind: isApproverMode ? "edit_approver" : "revisi",
-    approval_reset: !isApproverMode,
+    revision_kind: isApproverMode
+      ? "edit_approver"
+      : isModeratorMode
+        ? "edit_moderator"
+        : "revisi",
+    approval_reset: !keepApproval,
   });
   if (logErr) console.error("Gagal mencatat po_revisions:", logErr.message);
 
-  if (isApproverMode) {
+  // Edit moderator juga muncul di panel "Riwayat Moderator Edit".
+  let modLogErr: string | null = null;
+  if (isModeratorMode) {
+    const { error } = await supabase.from("moderator_edit_logs").insert({
+      doc_type: "po",
+      doc_id: poId,
+      user_id: user.id,
+      user_nama: editorName,
+      summary: `Moderator edit isi PO (Rev. ${nextRevision}, approval tidak diulang): ${summary}. Alasan: ${reason}`,
+      changes: { action: "po_edit_keep_approval", revision_no: nextRevision },
+    });
+    modLogErr = error?.message || null;
+    if (modLogErr) console.error("Gagal mencatat moderator_edit_logs:", modLogErr);
+  }
+  const historyWarning =
+    logErr || modLogErr
+      ? `PO tersimpan, tetapi riwayat gagal dicatat: ${[logErr?.message, modLogErr].filter(Boolean).join("; ")}`
+      : undefined;
+
+  if (keepApproval) {
     // Approval tidak diulang: cukup kabari PIC + approver lain bahwa isi PO
     // berubah (bukan permintaan approval baru).
     const recipients = new Set<string>();
@@ -607,7 +690,7 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
       createNotification({
         userId: uid,
         type: "general",
-        title: `PO diedit approver (Rev. ${nextRevision})`,
+        title: `PO diedit ${isModeratorMode ? "moderator" : "approver"} (Rev. ${nextRevision})`,
         message: `PO ${poKode} diedit oleh ${editorName}: ${reason}. Perubahan: ${summary}. Approval tidak diulang.`,
         documentType: "PO",
         documentId: poId,
@@ -619,7 +702,7 @@ export async function revisePurchaseOrder(poId: number, payload: PoRevisionPaylo
     revalidatePath(`/po/${poId}`);
     revalidatePath("/pr");
     if (poJenis === "so") revalidatePath("/so-reguler/so");
-    return { success: true, revision: nextRevision };
+    return { success: true, revision: nextRevision, warning: historyWarning };
   }
 
   // Notifikasi: approver yang pending + PIC PO (kalau bukan editornya sendiri).
@@ -697,8 +780,11 @@ async function checkApproverEditAccess(
  * dan form edit (mode revisi vs mode approver).
  */
 export async function getPoEditAccess(poId: number): Promise<{
-  mode: "revisi" | "approver" | null;
+  // "moderator" = hanya edit tanpa approval ulang (PO CLOSED).
+  mode: "revisi" | "approver" | "moderator" | null;
   priceLocked: boolean;
+  // Moderator boleh memilih "pertahankan approval" (mode "moderator").
+  canKeepApproval?: boolean;
   reason?: string;
 }> {
   const supabase = await createClient();
@@ -720,20 +806,26 @@ export async function getPoEditAccess(poId: number): Promise<{
     .map((ur: any) => (Array.isArray(ur.roles) ? ur.roles[0]?.name : ur.roles?.name))
     .filter(Boolean);
   const hasPriceAccess = canRevisePO(roleNames);
+  const isModerator = roleNames.includes("moderator");
+  const canKeepApproval =
+    isModerator && po.po_status !== "rejected" && po.po_jenis !== "konsinyasi";
 
   if (po.po_status === "closed") {
+    if (canKeepApproval) {
+      return { mode: "moderator", priceLocked: false, canKeepApproval: true };
+    }
     return {
       mode: null,
       priceLocked: !hasPriceAccess,
       reason: "PO sudah CLOSED (ada item yang dibatalkan), tidak bisa diedit lagi.",
     };
   }
-  if (isPoApprover(po.approvals, user.id)) {
+  if (isPoApprover(po.approvals, user.id) && !isModerator) {
     const blocked = await checkApproverEditAccess(supabase, po, user.id);
     if (!blocked) return { mode: "approver", priceLocked: !hasPriceAccess };
     if (!hasPriceAccess) return { mode: null, priceLocked: true, reason: blocked };
   }
-  if (hasPriceAccess) return { mode: "revisi", priceLocked: false };
+  if (hasPriceAccess) return { mode: "revisi", priceLocked: false, canKeepApproval };
   return {
     mode: null,
     priceLocked: true,

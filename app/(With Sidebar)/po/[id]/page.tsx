@@ -107,7 +107,7 @@ export default function PODetailPage({
   const [roleNames, setRoleNames] = useState<string[]>([]);
   // Hak edit PO (revisi purchasing/moderator atau edit approver sebelum RI).
   const [editAccess, setEditAccess] = useState<{
-    mode: "revisi" | "approver" | null;
+    mode: "revisi" | "approver" | "moderator" | null;
     reason?: string;
   }>({ mode: null });
   const [pendingRiQty, setPendingRiQty] = useState<Record<number, number>>({});
@@ -557,7 +557,9 @@ export default function PODetailPage({
                   title={
                     editAccess.mode === "approver"
                       ? "Edit sebagai approver (sebelum ada RI) — approval tidak diulang"
-                      : "Revisi PO — approval diulang dari awal"
+                      : editAccess.mode === "moderator"
+                        ? "Edit moderator (PO CLOSED) — approval tidak diulang, item batal terkunci"
+                        : "Revisi PO — approval diulang dari awal (moderator bisa memilih pertahankan approval)"
                   }
                 >
                   <Pencil className="h-4 w-4" /> Edit PO
