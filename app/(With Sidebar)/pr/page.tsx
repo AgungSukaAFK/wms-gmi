@@ -30,6 +30,10 @@ import {
   MapPin,
   Navigation2,
   ArrowUpDown,
+  Clock,
+  X,
+  Pencil,
+  Hash,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import {
@@ -39,7 +43,20 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  BulkEditPrDialog,
+  type BulkPrMode,
+  type BulkPrRow,
+} from "@/components/pr/bulk-edit-pr-dialog";
+import { BulkPrHistoryDialog } from "@/components/pr/bulk-pr-history-dialog";
+import { EditPrKodeDialog } from "@/components/pr/edit-pr-kode-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import Link from "next/link";
 import { PRDetailSheet } from "@/components/pr/pr-detail-sheet";
@@ -195,6 +212,61 @@ export default function PRListPage() {
   // Detail Sheet State
   const [selectedPrId, setSelectedPrId] = useState<number | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
+
+  // Edit massal (moderator). Pilihan bertahan saat ganti halaman, direset saat
+  // filter/pencarian berubah supaya tidak ada PR tersembunyi ikut terproses.
+  const isModerator = !!userProfile?.isModerator;
+  const [selectedRows, setSelectedRows] = useState<Record<number, BulkPrRow>>({});
+  const selectionKey = JSON.stringify([
+    debouncedSearch,
+    statusFilters,
+    convertStatusFilters,
+    accurateFilter,
+    locationFilters,
+    dateFrom,
+    dateTo,
+    jenisFilters,
+    asalFilters,
+    barangFilter,
+  ]);
+  const [prevSelectionKey, setPrevSelectionKey] = useState(selectionKey);
+  if (selectionKey !== prevSelectionKey) {
+    setPrevSelectionKey(selectionKey);
+    setSelectedRows({});
+  }
+  const [bulkMode, setBulkMode] = useState<BulkPrMode | null>(null);
+  const [bulkHistoryOpen, setBulkHistoryOpen] = useState(false);
+  // Setelah edit massal, data di pilihan (status/accurate) jadi basi: pilihan
+  // dikosongkan saat dialog ditutup.
+  const [bulkDirty, setBulkDirty] = useState(false);
+  const [kodeEditTarget, setKodeEditTarget] = useState<{ id: number; kode: string } | null>(null);
+  const selectedList = Object.values(selectedRows);
+  const pageAllSelected = prs.length > 0 && prs.every((r) => selectedRows[r.id]);
+
+  const toSelectionRow = (r: any): BulkPrRow => ({
+    id: r.id,
+    pr_kode: r.pr_kode,
+    pr_status: r.pr_status,
+    accurate: !!r.accurate,
+  });
+
+  const toggleRow = (r: any, checked: boolean) =>
+    setSelectedRows((prev) => {
+      const next = { ...prev };
+      if (checked) next[r.id] = toSelectionRow(r);
+      else delete next[r.id];
+      return next;
+    });
+
+  const togglePage = (checked: boolean) =>
+    setSelectedRows((prev) => {
+      const next = { ...prev };
+      for (const r of prs) {
+        if (checked) next[r.id] = toSelectionRow(r);
+        else delete next[r.id];
+      }
+      return next;
+    });
 
   const fetchUser = async () => {
     const {
@@ -827,6 +899,61 @@ export default function PRListPage() {
 
       {/* Section 3: Table */}
       <Content>
+        {isModerator && selectedList.length === 0 && (
+          <div className="mb-2 flex justify-end">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1.5 text-[11px] font-semibold text-muted-foreground"
+              onClick={() => setBulkHistoryOpen(true)}
+            >
+              <Clock className="h-3.5 w-3.5" /> Riwayat Aksi Massal
+            </Button>
+          </div>
+        )}
+        {isModerator && selectedList.length > 0 && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2">
+            <span className="text-xs font-bold text-foreground">
+              {selectedList.length} PR dipilih
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 gap-1.5 text-xs font-semibold"
+                onClick={() => setSelectedRows({})}
+              >
+                <X className="h-3.5 w-3.5" /> Batal Pilih
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 gap-1.5 text-xs font-semibold"
+                onClick={() => setBulkHistoryOpen(true)}
+              >
+                <Clock className="h-3.5 w-3.5" /> Riwayat
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button size="sm" className="h-8 gap-1.5 text-xs font-bold">
+                    <Pencil className="h-3.5 w-3.5" /> Edit Massal
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={() => setBulkMode("approval")}>
+                    Jalur Approval
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setBulkMode("accurate")}>
+                    Status Accurate
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setBulkMode("tanggal")}>
+                    Tanggal PR
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          </div>
+        )}
         {columnOrder.isCustomOrder && (
           <ColumnOrderReset onReset={columnOrder.resetOrder} />
         )}
@@ -839,6 +966,16 @@ export default function PRListPage() {
               onMove={columnOrder.moveColumn}
               className="hover:bg-transparent h-10"
             >
+              {isModerator && (
+                <TableHead className="w-10 pl-4">
+                  <Checkbox
+                    checked={pageAllSelected}
+                    onCheckedChange={(v) => togglePage(v === true)}
+                    disabled={loading || prs.length === 0}
+                    aria-label="Pilih semua di halaman ini"
+                  />
+                </TableHead>
+              )}
               {columnOrder.orderedColumns.map((column) => (
                 <ReorderableTableHead
                   key={column.id}
@@ -856,7 +993,7 @@ export default function PRListPage() {
             {loading ? (
               Array.from({ length: limit }, (_, i) => (
                 <TableRow key={i}>
-                  <TableCell colSpan={8}>
+                  <TableCell colSpan={isModerator ? 9 : 8}>
                     <Skeleton className="h-8 w-full" />
                   </TableCell>
                 </TableRow>
@@ -864,7 +1001,7 @@ export default function PRListPage() {
             ) : prs.length === 0 ? (
               <TableRow>
                 <TableCell
-                  colSpan={8}
+                  colSpan={isModerator ? 9 : 8}
                   className="h-48 text-center text-muted-foreground/40 font-bold uppercase tracking-widest text-[10px]"
                 >
                   {activeFilters.length > 0 || debouncedSearch
@@ -879,6 +1016,15 @@ export default function PRListPage() {
                   className="group hover:bg-muted/30 transition-all border-b border-border/50 h-16 cursor-pointer"
                   onClick={() => handleRowClick(pr.id)}
                 >
+                  {isModerator && (
+                    <TableCell className="pl-4" onClick={(e) => e.stopPropagation()}>
+                      <Checkbox
+                        checked={!!selectedRows[pr.id]}
+                        onCheckedChange={(v) => toggleRow(pr, v === true)}
+                        aria-label={`Pilih ${pr.pr_kode}`}
+                      />
+                    </TableCell>
+                  )}
                   {columnOrder.order.map((id) => (
                     <React.Fragment key={id}>{renderCell(pr, id)}</React.Fragment>
                   ))}
@@ -890,6 +1036,13 @@ export default function PRListPage() {
                       <DropdownMenuItem onSelect={() => handleRowClick(pr.id)}>
                         <Eye className="mr-2 h-4 w-4" /> Lihat Detail
                       </DropdownMenuItem>
+                      {isModerator && (
+                        <DropdownMenuItem
+                          onSelect={() => setKodeEditTarget({ id: pr.id, kode: pr.pr_kode })}
+                        >
+                          <Hash className="mr-2 h-4 w-4" /> Edit No PR
+                        </DropdownMenuItem>
+                      )}
                     </RowActionsMenu>
                   </TableCell>
                 </TableRow>
@@ -918,6 +1071,46 @@ export default function PRListPage() {
         onOpenChange={setSheetOpen}
         onUpdate={fetchPRs}
       />
+
+      {isModerator && bulkMode && (
+        <BulkEditPrDialog
+          open
+          onOpenChange={(o) => {
+            if (o) return;
+            setBulkMode(null);
+            if (bulkDirty) {
+              setSelectedRows({});
+              setBulkDirty(false);
+            }
+          }}
+          mode={bulkMode}
+          rows={selectedList}
+          onFinished={() => {
+            setBulkDirty(true);
+            fetchPRs();
+          }}
+        />
+      )}
+
+      {isModerator && bulkHistoryOpen && (
+        <BulkPrHistoryDialog open onOpenChange={setBulkHistoryOpen} />
+      )}
+
+      {isModerator && kodeEditTarget && (
+        <EditPrKodeDialog
+          open
+          onOpenChange={(o) => !o && setKodeEditTarget(null)}
+          prId={kodeEditTarget.id}
+          currentKode={kodeEditTarget.kode}
+          onSaved={(newKode) => {
+            const id = kodeEditTarget.id;
+            setSelectedRows((prev) =>
+              prev[id] ? { ...prev, [id]: { ...prev[id], pr_kode: newKode } } : prev,
+            );
+            fetchPRs();
+          }}
+        />
+      )}
     </>
   );
 }

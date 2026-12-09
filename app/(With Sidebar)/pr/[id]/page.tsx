@@ -28,6 +28,7 @@ import {
   XCircle,
   Printer,
   ShieldAlert,
+  Hash,
   Trash2,
   Save,
   RotateCcw,
@@ -66,6 +67,7 @@ import {
 import { ApprovalFlowEditor } from "@/components/moderator/approval-flow-editor";
 import { ModeratorEditLogPanel } from "@/components/moderator/moderator-edit-log-panel";
 import { CascadeDeleteDialog } from "@/components/moderator/cascade-delete-dialog";
+import { EditPrKodeDialog } from "@/components/pr/edit-pr-kode-dialog";
 import { toast } from "@/lib/toast";
 import { cn, formatDate, formatDateTime } from "@/lib/utils";
 import { Label } from "@/components/ui/label";
@@ -132,6 +134,7 @@ export default function PRDetailPage({
   >([]);
   const [modDeletedItemIds, setModDeletedItemIds] = useState<number[]>([]);
   const [modLogRefreshKey, setModLogRefreshKey] = useState(0);
+  const [kodeDialogOpen, setKodeDialogOpen] = useState(false);
 
   useEffect(() => {
     if (prId) {
@@ -621,6 +624,16 @@ export default function PRDetailPage({
                 onClick={enterModEditMode}
               >
                 <ShieldAlert className="h-4 w-4" /> Moderator Edit
+              </Button>
+            )}
+            {isModerator && !modEditMode && pr && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="gap-2 font-semibold"
+                onClick={() => setKodeDialogOpen(true)}
+              >
+                <Hash className="h-4 w-4" /> Edit No PR
               </Button>
             )}
             {isModerator && !modEditMode && pr && (
@@ -1327,6 +1340,19 @@ export default function PRDetailPage({
         onOpenChange={setSignatureDialogOpen}
         onConfirm={handleApproveConfirm}
       />
+
+      {isModerator && kodeDialogOpen && pr && (
+        <EditPrKodeDialog
+          open
+          onOpenChange={setKodeDialogOpen}
+          prId={Number(prId)}
+          currentKode={pr.pr_kode}
+          onSaved={() => {
+            setModLogRefreshKey((k) => k + 1);
+            fetchDetails();
+          }}
+        />
+      )}
     </>
   );
 }
