@@ -12,7 +12,13 @@ import {
   fetchPoSourcePrIds,
   syncPoReceiveAndCompletion,
 } from "@/lib/procurement-status";
-import { fetchPoSoIds, refreshSoStatuses } from "@/lib/so-reguler";
+import {
+  computeSoItemRemaining,
+  fetchPoSoIds,
+  fetchSoItemFulfillment,
+  refreshSoStatuses,
+} from "@/lib/so-reguler";
+import { fetchPrItemConvertedQty, isPrItemRejected } from "@/lib/pr-po-coverage";
 import {
   PO_ITEM_SELECT,
   buildPoRevisionSnapshot,
@@ -51,6 +57,41 @@ function actorRole(roleNames: string[]) {
   if (roleNames.includes("purchasing")) return "purchasing";
   if (roleNames.includes("moderator")) return "moderator";
   return "approver";
+}
+
+/**
+ * No. revisi berikutnya. Ambil yang terbesar dari pos.po_revision dan
+ * revision_no yang sudah tercatat, supaya insert po_revisions tidak bentrok
+ * dengan UNIQUE (po_id, revision_no) kalau counter header pernah tertinggal.
+ */
+async function nextPoRevisionNo(supabase: any, po: any): Promise<number> {
+  const { data } = await supabase
+    .from("po_revisions")
+    .select("revision_no")
+    .eq("po_id", po.id)
+    .order("revision_no", { ascending: false })
+    .limit(1);
+  return Math.max(num(po.po_revision), num(data?.[0]?.revision_no)) + 1;
+}
+
+/** Aksi moderator juga muncul di panel "Riwayat Moderator Edit". */
+async function logModeratorAction(
+  supabase: any,
+  actor: { id: string; nama: string; roleNames: string[] },
+  poId: number,
+  summary: string,
+  changes: Record<string, any>,
+) {
+  if (!actor.roleNames.includes("moderator")) return null;
+  const { error } = await supabase.from("moderator_edit_logs").insert({
+    doc_type: "po",
+    doc_id: poId,
+    user_id: actor.id,
+    user_nama: actor.nama,
+    summary,
+    changes,
+  });
+  return error?.message || null;
 }
 
 /**
@@ -144,7 +185,7 @@ export async function cancelPoItem(poItemId: number, reason: string) {
   // dihapus (qty_pr wajib > 0).
   const { data: links } = await supabase
     .from("po_item_pr_links")
-    .select("id, qty_pr")
+    .select("id, pr_item_id, qty_pr")
     .eq("po_item_id", poItemId);
   for (const l of links || []) {
     const scaled = Math.floor(((num(l.qty_pr) * received) / oldQty) * 10000) / 10000;
@@ -155,7 +196,7 @@ export async function cancelPoItem(poItemId: number, reason: string) {
     }
   }
 
-  const nextRevision = num(po.po_revision) + 1;
+  const nextRevision = await nextPoRevisionNo(supabase, po);
   const { error: headerErr } = await supabase
     .from("pos")
     .update({ po_status: "closed", po_revision: nextRevision })
@@ -203,14 +244,30 @@ export async function cancelPoItem(poItemId: number, reason: string) {
       po_id: po.id,
       po_item_id: poItemId,
       action: "cancel",
-      detail: { qty_before: oldQty, qty_received: received, qty_cancelled: cancelQty },
+      detail: {
+        qty_before: oldQty,
+        qty_received: received,
+        qty_cancelled: cancelQty,
+        links_before: (links || []).map((l: any) => ({
+          pr_item_id: l.pr_item_id,
+          qty_pr: num(l.qty_pr),
+        })),
+      },
       note,
       changed_by: actor.id,
       changed_by_nama: actor.nama,
     }),
   ]);
-  if (revErr) console.error("Gagal mencatat po_revisions:", revErr.message);
-  if (logErr) console.error("Gagal mencatat po_item_status_logs:", logErr.message);
+  const modLogErr = await logModeratorAction(supabase, actor, po.id, `Moderator membatalkan ${summary}. Alasan: ${note}`, {
+    action: "po_item_cancel",
+    po_item_id: poItemId,
+    part_number: item.part_number,
+    qty_before: oldQty,
+    qty_received: received,
+    qty_cancelled: cancelQty,
+  });
+  const historyErrors = [revErr?.message, logErr?.message, modLogErr].filter(Boolean);
+  if (historyErrors.length > 0) console.error("Gagal mencatat riwayat batal item PO:", historyErrors);
 
   // Kabari PIC + approver lain.
   const recipients = new Set<string>();
@@ -238,7 +295,240 @@ export async function cancelPoItem(poItemId: number, reason: string) {
   revalidatePath("/pr");
   revalidatePath("/receive");
   if (po.po_jenis === "so" || po.so_id) revalidatePath("/so-reguler/so");
-  return { success: true, cancelledQty: cancelQty };
+  return {
+    success: true,
+    cancelledQty: cancelQty,
+    warning:
+      historyErrors.length > 0
+        ? `Item dibatalkan, tetapi riwayat gagal dicatat: ${historyErrors.join("; ")}`
+        : undefined,
+  };
+}
+
+/**
+ * Pulihkan item PO yang sudah dibatalkan: sebagian / seluruh qty_cancelled
+ * dikembalikan ke po_items.qty sehingga barang itu bisa diterima lagi lewat
+ * RI. Qty dicek ulang terhadap sisa PR / SO sumber (qty yang dibatalkan
+ * sempat dikembalikan ke sana dan bisa saja sudah di-PO ulang). Kalau tidak
+ * ada lagi item batal, PO kembali 'approved' (lalu 'completed' bila semua
+ * sudah diterima).
+ */
+export async function restorePoItem(poItemId: number, qty: number, reason: string) {
+  const supabase = await createClient();
+  const actor = await loadActor(supabase);
+  if (!actor) return { error: "Session expired." };
+
+  const note = reason?.trim();
+  if (!note) return { error: "Alasan pemulihan wajib diisi." };
+
+  const { data: item } = await supabase
+    .from("po_items")
+    .select(
+      "id, po_id, part_number, part_name, satuan, qty, qty_received, qty_cancelled, pr_item_id, so_item_id",
+    )
+    .eq("id", poItemId)
+    .maybeSingle();
+  if (!item) return { error: "Item PO tidak ditemukan." };
+
+  const { data: po } = await supabase.from("pos").select("*").eq("id", item.po_id).single();
+  if (!po) return { error: "PO tidak ditemukan." };
+
+  if (!canManagePoItems(actor.roleNames, po.approvals, actor.id)) {
+    return { error: "Hanya approver PO ini, purchasing, atau moderator yang dapat memulihkan item." };
+  }
+  if (!(PO_CANCELLABLE_STATUSES as readonly string[]).includes(po.po_status)) {
+    return { error: `PO berstatus ${po.po_status}, item tidak bisa dipulihkan.` };
+  }
+
+  const oldQty = num(item.qty);
+  const oldCancelled = num(item.qty_cancelled);
+  const restoreQty = Number(qty);
+  if (oldCancelled <= 0) {
+    return { error: `Item ${item.part_number} tidak punya qty yang dibatalkan.` };
+  }
+  if (!Number.isInteger(restoreQty) || restoreQty <= 0 || restoreQty > oldCancelled) {
+    return { error: `Qty dipulihkan harus bilangan bulat 1 – ${oldCancelled}.` };
+  }
+
+  // Qty batal sudah dikembalikan ke PR / SO sumber -- pastikan belum dipakai
+  // PO lain. qty PO ini saat ini sudah ikut terhitung di "sudah di-PO".
+  if (item.pr_item_id) {
+    const { data: prItem } = await supabase
+      .from("pr_items")
+      .select("id, qty, status")
+      .eq("id", item.pr_item_id)
+      .maybeSingle();
+    if (prItem) {
+      if (isPrItemRejected(prItem)) {
+        return { error: `Item PR sumber ${item.part_number} sudah ditolak, tidak bisa dipulihkan.` };
+      }
+      const converted = await fetchPrItemConvertedQty(supabase, [prItem.id]);
+      const sisa = Math.max(0, num(prItem.qty) - (converted.get(prItem.id) || 0));
+      if (restoreQty > sisa) {
+        return {
+          error: `Sisa PR untuk ${item.part_number} tinggal ${sisa} (sebagian sudah di-PO ulang di PO lain). Pulihkan maksimal ${sisa}.`,
+        };
+      }
+    }
+  }
+  if (item.so_item_id) {
+    const { data: soItem } = await supabase
+      .from("so_reguler_items")
+      .select("id, qty")
+      .eq("id", item.so_item_id)
+      .maybeSingle();
+    if (soItem) {
+      const f = await fetchSoItemFulfillment(supabase, [soItem.id]);
+      const { sisaPo } = computeSoItemRemaining(num(soItem.qty), f.get(soItem.id));
+      if (restoreQty > sisaPo) {
+        return {
+          error: `Sisa SO untuk ${item.part_number} tinggal ${sisaPo} (sebagian sudah di-PO ulang / dikirim dari stok). Pulihkan maksimal ${sisaPo}.`,
+        };
+      }
+    }
+  }
+
+  const { data: beforeRows } = await supabase
+    .from("po_items")
+    .select(PO_ITEM_SELECT)
+    .eq("po_id", po.id);
+  const snapshotBefore = buildPoRevisionSnapshot(po, flattenPoItems(beforeRows || []));
+
+  const newCancelled = oldCancelled - restoreQty;
+  const { data: claimed, error: updErr } = await supabase
+    .from("po_items")
+    .update({
+      qty: oldQty + restoreQty,
+      qty_cancelled: newCancelled,
+      ...(newCancelled === 0
+        ? { cancel_reason: null, cancelled_by: null, cancelled_by_nama: null, cancelled_at: null }
+        : {}),
+    })
+    .eq("id", poItemId)
+    .eq("qty", oldQty)
+    .eq("qty_cancelled", oldCancelled)
+    .select("id");
+  if (updErr) return { error: updErr.message };
+  if (!claimed || claimed.length === 0) {
+    return { error: "Item ini baru saja berubah (ada penerimaan / edit lain). Muat ulang halaman." };
+  }
+
+  // PO tetap CLOSED selama masih ada item lain yang dibatalkan.
+  const { count: stillCancelled } = await supabase
+    .from("po_items")
+    .select("id", { count: "exact", head: true })
+    .eq("po_id", po.id)
+    .gt("qty_cancelled", 0);
+  const nextStatus = (stillCancelled || 0) > 0 ? "closed" : "approved";
+  const nextRevision = await nextPoRevisionNo(supabase, po);
+  const { error: headerErr } = await supabase
+    .from("pos")
+    .update({ po_status: nextStatus, po_revision: nextRevision })
+    .eq("id", po.id);
+  if (headerErr) return { error: headerErr.message };
+
+  const sourcePrIds = await fetchPoSourcePrIds(supabase, po.id);
+  await syncPoReceiveAndCompletion(supabase, po.id);
+  for (const prId of sourcePrIds) {
+    await applyPrConversionStatus(supabase, prId);
+    await applyPrCompletionStatus(supabase, prId);
+  }
+  if (po.po_jenis === "so" || po.so_id)
+    await refreshSoStatuses(supabase, await fetchPoSoIds(supabase, po.id));
+
+  const { data: afterPo } = await supabase.from("pos").select("*").eq("id", po.id).single();
+  const { data: afterRows } = await supabase
+    .from("po_items")
+    .select(PO_ITEM_SELECT)
+    .eq("po_id", po.id);
+  const snapshotAfter = buildPoRevisionSnapshot(afterPo || po, flattenPoItems(afterRows || []));
+  const changes = diffPoRevision(snapshotBefore, snapshotAfter);
+  const finalStatus = afterPo?.po_status || nextStatus;
+  const summary = `item ${item.part_number} dipulihkan ${restoreQty} ${item.satuan}; PO menjadi ${String(finalStatus).toUpperCase()}`;
+
+  const [{ error: revErr }, { error: logErr }] = await Promise.all([
+    supabase.from("po_revisions").insert({
+      po_id: po.id,
+      revision_no: nextRevision,
+      edited_by: actor.id,
+      edited_by_nama: actor.nama,
+      edited_by_role: actorRole(actor.roleNames),
+      reason: note,
+      summary,
+      changes,
+      snapshot_before: snapshotBefore,
+      snapshot_after: snapshotAfter,
+      revision_kind: "pulih_item",
+      approval_reset: false,
+    }),
+    supabase.from("po_item_status_logs").insert({
+      po_id: po.id,
+      po_item_id: poItemId,
+      action: "restore",
+      detail: {
+        qty_before: oldQty,
+        qty_after: oldQty + restoreQty,
+        qty_restored: restoreQty,
+        qty_cancelled_after: newCancelled,
+      },
+      note,
+      changed_by: actor.id,
+      changed_by_nama: actor.nama,
+    }),
+  ]);
+  const modLogErr = await logModeratorAction(supabase, actor, po.id, `Moderator memulihkan ${summary}. Alasan: ${note}`, {
+    action: "po_item_restore",
+    po_item_id: poItemId,
+    part_number: item.part_number,
+    qty_before: oldQty,
+    qty_restored: restoreQty,
+  });
+  const historyErrors = [revErr?.message, logErr?.message, modLogErr].filter(Boolean);
+  if (historyErrors.length > 0) console.error("Gagal mencatat riwayat pulih item PO:", historyErrors);
+
+  const recipients = new Set<string>();
+  if (po.po_pic_id) recipients.add(po.po_pic_id);
+  for (const a of po.approvals || []) {
+    const uid = a?.userid || a?.user_id;
+    if (uid) recipients.add(uid);
+  }
+  recipients.delete(actor.id);
+  for (const uid of recipients) {
+    createNotification({
+      userId: uid,
+      type: "general",
+      title: "Item PO dipulihkan",
+      message: `${actor.nama} memulihkan ${restoreQty} ${item.satuan} ${item.part_number} di PO ${po.po_kode}: ${note}. PO berstatus ${String(finalStatus).toUpperCase()}; item ini bisa diterima lagi lewat RI.`,
+      documentType: "PO",
+      documentId: po.id,
+      documentUrl: `/po/${po.id}`,
+      metadata: { document_number: po.po_kode, revision_no: nextRevision },
+    }).catch(console.error);
+  }
+
+  revalidatePath("/po");
+  revalidatePath(`/po/${po.id}`);
+  revalidatePath("/pr");
+  revalidatePath("/receive");
+  if (po.po_jenis === "so" || po.so_id) revalidatePath("/so-reguler/so");
+
+  // PO Non-PR: link manual ke PR tidak dipulihkan otomatis (qty_pr diisi
+  // manual dalam satuan PR, dan link hanya bisa dihapus/ditambah moderator).
+  const warnings: string[] = [];
+  if (po.po_jenis === "non_pr") {
+    warnings.push(
+      "PO Non-PR: periksa lagi link ke PR di panel Non-PR, qty link tidak dipulihkan otomatis.",
+    );
+  }
+  if (historyErrors.length > 0) {
+    warnings.push(`Riwayat gagal dicatat: ${historyErrors.join("; ")}`);
+  }
+  return {
+    success: true,
+    restoredQty: restoreQty,
+    poStatus: finalStatus as string,
+    warning: warnings.length > 0 ? warnings.join(" ") : undefined,
+  };
 }
 
 /** Ubah status progres / estimasi / catatan satu barang PO. */

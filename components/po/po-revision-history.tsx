@@ -112,7 +112,9 @@ function RevisionEntry({ rev, canViewPrice }: { rev: any; canViewPrice: boolean 
   const kindLabel =
     rev.revision_kind === "batal_item"
       ? "Batal Item"
-      : rev.revision_kind === "edit_approver"
+      : rev.revision_kind === "pulih_item"
+        ? "Pulih Item"
+        : rev.revision_kind === "edit_approver"
         ? "Edit Approver"
         : null;
   const prevApprovals: any[] = approvalReset ? rev.snapshot_before?.approvals || [] : [];
@@ -150,7 +152,9 @@ function RevisionEntry({ rev, canViewPrice }: { rev: any; canViewPrice: boolean 
                   "text-[8px] font-bold uppercase",
                   rev.revision_kind === "batal_item"
                     ? "border-destructive/40 text-destructive"
-                    : "border-primary/40 text-primary",
+                    : rev.revision_kind === "pulih_item"
+                      ? "border-success/40 text-success"
+                      : "border-primary/40 text-primary",
                 )}
               >
                 {kindLabel}
@@ -164,7 +168,11 @@ function RevisionEntry({ rev, canViewPrice }: { rev: any; canViewPrice: boolean 
 
         <div className="rounded-md border-l-2 border-warning bg-warning/5 px-2.5 py-1.5">
           <p className="text-[9px] font-bold uppercase text-muted-foreground">
-            {rev.revision_kind === "batal_item" ? "Alasan Pembatalan" : "Alasan"}
+            {rev.revision_kind === "batal_item"
+              ? "Alasan Pembatalan"
+              : rev.revision_kind === "pulih_item"
+                ? "Alasan Pemulihan"
+                : "Alasan"}
           </p>
           <p className="text-[11px] text-foreground whitespace-pre-wrap">{rev.reason}</p>
         </div>

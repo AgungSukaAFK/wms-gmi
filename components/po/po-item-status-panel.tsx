@@ -13,6 +13,7 @@ import {
   Loader2,
   PackageCheck,
   Pencil,
+  Undo2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -50,6 +51,7 @@ import {
 import {
   cancelPoItem,
   getPoItemStatusLogs,
+  restorePoItem,
   updatePoItemStatus,
 } from "@/services/po-item-actions";
 
@@ -105,6 +107,7 @@ export function PoItemStatusPanel({
 }) {
   const [editItem, setEditItem] = useState<PoItemStatusRow | null>(null);
   const [cancelItem, setCancelItem] = useState<PoItemStatusRow | null>(null);
+  const [restoreItem, setRestoreItem] = useState<PoItemStatusRow | null>(null);
   const [logs, setLogs] = useState<any[]>([]);
   const [showLogs, setShowLogs] = useState(false);
   const [logsKey, setLogsKey] = useState(0);
@@ -187,6 +190,7 @@ export function PoItemStatusPanel({
                 canCancelInStatus &&
                 !isKonsinyasi &&
                 outstanding > 0;
+              const restorable = canManage && canCancelInStatus && cancelled > 0;
               return (
                 <TableRow key={item.id} className="border-b border-border/40 align-top">
                   <TableCell className="pl-4 py-2.5">
@@ -299,6 +303,16 @@ export function PoItemStatusPanel({
                             <Ban className="h-3 w-3" /> Batalkan
                           </Button>
                         )}
+                        {restorable && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-6 px-2 text-[9px] font-bold uppercase gap-1 border-success/40 text-success hover:bg-success/10"
+                            onClick={() => setRestoreItem(item)}
+                          >
+                            <Undo2 className="h-3 w-3" /> Pulihkan
+                          </Button>
+                        )}
                       </div>
                     </TableCell>
                   )}
@@ -339,10 +353,18 @@ export function PoItemStatusPanel({
                       variant="outline"
                       className={cn(
                         "text-[8px] font-bold uppercase",
-                        l.action === "cancel" ? SOFT.red : SOFT.sky,
+                        l.action === "cancel"
+                          ? SOFT.red
+                          : l.action === "restore"
+                            ? SOFT.emerald
+                            : SOFT.sky,
                       )}
                     >
-                      {l.action === "cancel" ? "Dibatalkan" : "Status diubah"}
+                      {l.action === "cancel"
+                        ? "Dibatalkan"
+                        : l.action === "restore"
+                          ? "Dipulihkan"
+                          : "Status diubah"}
                     </Badge>
                     <span className="font-bold">{l.changed_by_nama || "-"}</span>
                     <span className="text-muted-foreground">{formatDate(l.created_at)}</span>
@@ -368,6 +390,12 @@ export function PoItemStatusPanel({
         onClose={() => setCancelItem(null)}
         onSaved={afterChange}
       />
+      <RestoreItemDialog
+        key={`restore-${restoreItem?.id ?? "none"}`}
+        item={restoreItem}
+        onClose={() => setRestoreItem(null)}
+        onSaved={afterChange}
+      />
     </div>
   );
 }
@@ -376,6 +404,10 @@ function describeLog(l: any): string {
   if (l.action === "cancel") {
     const d = l.detail || {};
     return `Batal ${d.qty_cancelled ?? "-"} (qty ${d.qty_before ?? "-"}, sudah diterima ${d.qty_received ?? 0})${l.note ? ` — ${l.note}` : ""}`;
+  }
+  if (l.action === "restore") {
+    const d = l.detail || {};
+    return `Pulih ${d.qty_restored ?? "-"} (qty ${d.qty_before ?? "-"} → ${d.qty_after ?? "-"}, sisa batal ${d.qty_cancelled_after ?? 0})${l.note ? ` — ${l.note}` : ""}`;
   }
   const b = l.detail?.before || {};
   const a = l.detail?.after || {};
@@ -565,6 +597,7 @@ function CancelItemDialog({
       return;
     }
     toast.success(`${res.cancelledQty} ${item.satuan} ${item.part_number} dibatalkan. PO menjadi CLOSED.`);
+    if (res.warning) toast.warning(res.warning);
     onClose();
     await onSaved();
   };
@@ -607,7 +640,10 @@ function CancelItemDialog({
               PO {poStatus === "closed" ? "tetap" : "langsung menjadi"} <strong>CLOSED</strong>{" "}
               dan tidak bisa diedit lagi. Item lain yang aktif tetap bisa diterima lewat RI.
             </li>
-            <li>Pembatalan tidak bisa di-undo.</li>
+            <li>
+              Bisa dipulihkan lagi lewat tombol <strong>Pulihkan</strong> selama
+              qty PR / SO sumbernya belum di-PO ulang.
+            </li>
           </ul>
           {pendingRi > 0 && (
             <div className="rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-[11px] font-semibold text-warning">
@@ -639,6 +675,125 @@ function CancelItemDialog({
           >
             {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <PackageCheck className="h-4 w-4" />}
             Batalkan &amp; Close PO
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function RestoreItemDialog({
+  item,
+  onClose,
+  onSaved,
+}: {
+  item: PoItemStatusRow | null;
+  onClose: () => void;
+  onSaved: () => void | Promise<void>;
+}) {
+  const maxQty = Number(item?.qty_cancelled) || 0;
+  const [qty, setQty] = useState(String(maxQty));
+  const [reason, setReason] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  if (!item) return null;
+  const qtyNum = Number(qty);
+  const qtyValid = Number.isInteger(qtyNum) && qtyNum > 0 && qtyNum <= maxQty;
+
+  const submit = async () => {
+    setSaving(true);
+    const res = await restorePoItem(item.id, qtyNum, reason);
+    setSaving(false);
+    if (res.error) {
+      toast.error(res.error);
+      return;
+    }
+    toast.success(
+      `${res.restoredQty} ${item.satuan} ${item.part_number} dipulihkan. PO berstatus ${String(res.poStatus || "").toUpperCase()}.`,
+    );
+    if (res.warning) toast.warning(res.warning);
+    onClose();
+    await onSaved();
+  };
+
+  return (
+    <Dialog open={!!item} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2 text-success">
+            <Undo2 className="h-4 w-4" /> Pulihkan Item PO
+          </DialogTitle>
+          <DialogDescription>
+            <span className="font-mono font-bold">{item.part_number}</span> — {item.part_name}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3">
+          <div className="grid grid-cols-3 gap-2 text-center">
+            <div className="rounded-lg border border-border p-2">
+              <p className="text-[9px] font-bold uppercase text-muted-foreground">Qty Aktif</p>
+              <p className="text-sm font-black">{item.qty}</p>
+            </div>
+            <div className="rounded-lg border border-border p-2">
+              <p className="text-[9px] font-bold uppercase text-muted-foreground">Diterima</p>
+              <p className="text-sm font-black text-success">{item.qty_received}</p>
+            </div>
+            <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-2">
+              <p className="text-[9px] font-bold uppercase text-destructive">Dibatalkan</p>
+              <p className="text-sm font-black text-destructive">{maxQty}</p>
+            </div>
+          </div>
+          {item.cancel_reason && (
+            <p className="text-[11px] text-muted-foreground">
+              Alasan batal sebelumnya: <span className="italic">&ldquo;{item.cancel_reason}&rdquo;</span>
+            </p>
+          )}
+          <ul className="text-[11px] text-muted-foreground space-y-1 list-disc pl-4">
+            <li>Qty yang dipulihkan kembali aktif di PO dan bisa diterima lewat RI.</li>
+            <li>
+              Qty dicek ke sisa PR / SO sumber; kalau sudah di-PO ulang di PO lain,
+              pemulihan ditolak.
+            </li>
+            <li>
+              Kalau tidak ada lagi item yang dibatalkan, PO kembali{" "}
+              <strong>APPROVED</strong> (atau COMPLETED bila semua sudah diterima).
+            </li>
+          </ul>
+          <div className="space-y-1.5">
+            <Label className="text-[10px] font-bold uppercase text-muted-foreground">
+              Qty Dipulihkan <span className="text-destructive">*</span>
+            </Label>
+            <Input
+              type="number"
+              min={1}
+              max={maxQty}
+              step={1}
+              value={qty}
+              onChange={(e) => setQty(e.target.value)}
+              className="h-9 text-xs"
+            />
+            {!qtyValid && qty !== "" && (
+              <p className="text-[10px] text-destructive">Qty harus bilangan bulat 1 – {maxQty}.</p>
+            )}
+          </div>
+          <div className="space-y-1.5">
+            <Label className="text-[10px] font-bold uppercase text-muted-foreground">
+              Alasan Pemulihan <span className="text-destructive">*</span>
+            </Label>
+            <Textarea
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="Mis. vendor ternyata sanggup supply, salah batal"
+              className="min-h-20 resize-none text-xs"
+            />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" onClick={onClose} disabled={saving}>
+            Kembali
+          </Button>
+          <Button onClick={submit} disabled={saving || !reason.trim() || !qtyValid} className="gap-2">
+            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Undo2 className="h-4 w-4" />}
+            Pulihkan Item
           </Button>
         </DialogFooter>
       </DialogContent>

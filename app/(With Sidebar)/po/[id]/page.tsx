@@ -134,6 +134,7 @@ export default function PODetailPage({
   >([]);
   const [modDeletedItemIds, setModDeletedItemIds] = useState<number[]>([]);
   const [modLogRefreshKey, setModLogRefreshKey] = useState(0);
+  const [revisionRefreshKey, setRevisionRefreshKey] = useState(0);
 
   useEffect(() => {
     if (poId) {
@@ -753,7 +754,12 @@ export default function PODetailPage({
             items={poItems}
             canManage={canManagePoItems(roleNames, po.approvals, currentUser?.id)}
             pendingRiQty={pendingRiQty}
-            onChanged={fetchDetails}
+            onChanged={async () => {
+              // Batal / pulih item tercatat di Riwayat PO & Riwayat Moderator.
+              setRevisionRefreshKey((k) => k + 1);
+              setModLogRefreshKey((k) => k + 1);
+              await fetchDetails();
+            }}
           />
         </Content>
       )}
@@ -1170,6 +1176,7 @@ export default function PODetailPage({
           canViewPrice={canViewPrice}
           createdAt={po?.created_at}
           createdBy={po?.po_pic}
+          refreshKey={revisionRefreshKey}
         />
       </Content>
 
