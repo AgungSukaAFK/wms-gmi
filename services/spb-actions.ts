@@ -468,7 +468,9 @@ const SPB_SORT_COLUMNS: Record<string, string> = {
   spb_completing_status: "spb_completing_status",
 };
 
-const SPB_LIST_SELECT = "*, details:spb_details(*), cabang(nama_cabang)";
+// details hanya dipakai untuk badge konsinyasi di list -> ambil 1 kolom saja.
+const SPB_LIST_SELECT =
+  "*, details:spb_details(dtl_spb_is_consignment), cabang(nama_cabang)";
 const SPB_LIST_STATUS_SELECT =
   "spb_base_status, spb_base_missing, spb_completing_status";
 

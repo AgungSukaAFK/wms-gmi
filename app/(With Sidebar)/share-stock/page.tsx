@@ -284,7 +284,7 @@ export default function ShareStockPage() {
     let query = supabase
       .from("mrs")
       .select(
-        `*, cabang(nama_cabang), mr_items!inner(item_priority, qty_sharestock_total, mr_sharestock_allocations(source_cabang_id, source_cabang:cabang!source_cabang_id(nama_cabang)))${itemEmbed}`,
+        `id, mr_kode, mr_pic, mr_tanggal, mr_status, mr_due_date, cabang_id, cabang(nama_cabang), mr_items!inner(item_priority, qty_sharestock_total, mr_sharestock_allocations(source_cabang_id, source_cabang:cabang!source_cabang_id(nama_cabang)))${itemEmbed}`,
         {
           count: "exact",
         },
