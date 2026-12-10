@@ -64,7 +64,6 @@ import {
 import { toast } from "@/lib/toast";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useAuthStore } from "@/stores/auth-store";
-import { ItemTransferDetailSheet } from "@/components/item-transfer/item-transfer-detail-sheet";
 import {
   BulkDeleteItemTransferDialog,
   type BulkDeleteItemTransferRow,
@@ -79,6 +78,13 @@ import {
 } from "@/lib/item-transfer-export";
 import { StatusBadge } from "@/components/status-badge";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const ItemTransferDetailSheet = dynamic(() =>
+  import("@/components/item-transfer/item-transfer-detail-sheet").then((m) => m.ItemTransferDetailSheet),
+);
 
 const STATUS_LABELS: Record<string, string> = { open: "Menunggu Approval", completed: "Selesai", done: "Selesai" };
 
@@ -826,12 +832,14 @@ export default function ItemTransferPage() {
         />
       </Content>
 
-      <ItemTransferDetailSheet
-        itId={selectedId}
-        open={detailOpen}
-        onOpenChange={setDetailOpen}
-        onUpdate={fetchData}
-      />
+      <MountWhenOpened open={detailOpen}>
+        <ItemTransferDetailSheet
+          itId={selectedId}
+          open={detailOpen}
+          onOpenChange={setDetailOpen}
+          onUpdate={fetchData}
+        />
+      </MountWhenOpened>
 
       {isModerator && bulkEditOpen && (
         <BulkEditItemTransferDialog

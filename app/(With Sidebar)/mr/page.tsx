@@ -51,7 +51,6 @@ import { Content } from "@/components/content";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import Link from "next/link";
-import { MRDetailSheet } from "@/components/mr/mr-detail-sheet";
 import { DatePickerString } from "@/components/date-picker-string";
 import { completedFilterStatuses } from "@/lib/document-status";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -93,6 +92,13 @@ import { StickyHeaderTable } from "@/components/sticky-header-table";
 import { TablePaginationFooter } from "@/components/table-pagination-footer";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
 import { getSessionUser } from "@/lib/supabase/session-user";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const MRDetailSheet = dynamic(() =>
+  import("@/components/mr/mr-detail-sheet").then((m) => m.MRDetailSheet),
+);
 
 const MR_SORT_COLUMNS: Record<string, string> = {
   mr_kode: "mr_kode",
@@ -1494,12 +1500,14 @@ export default function MaterialRequestPage() {
         />
       </Content>
 
-      <MRDetailSheet
-        mrId={selectedMrId}
-        open={detailOpen}
-        onOpenChange={setDetailOpen}
-        isModerator={!!userProfile?.isModerator}
-      />
+      <MountWhenOpened open={detailOpen}>
+        <MRDetailSheet
+          mrId={selectedMrId}
+          open={detailOpen}
+          onOpenChange={setDetailOpen}
+          isModerator={!!userProfile?.isModerator}
+        />
+      </MountWhenOpened>
 
       <ConfirmDialog
         destructive

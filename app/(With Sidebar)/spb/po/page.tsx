@@ -54,11 +54,17 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { DatePickerString } from "@/components/date-picker-string";
-import { CreateSpbPoDialog } from "@/components/spb/create-spb-po-dialog";
 import { getSpbPoList, updateSpbPo } from "@/services/spb-actions";
 import { formatDate, ymdToLocalStartIso } from "@/lib/utils";
 import { createClient } from "@/lib/supabase/client";
 import { getSessionUser } from "@/lib/supabase/session-user";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const CreateSpbPoDialog = dynamic(() =>
+  import("@/components/spb/create-spb-po-dialog").then((m) => m.CreateSpbPoDialog),
+);
 
 // Harus sama dengan kolom yang dicari di service list.
 const SPB_PO_SEARCH_FIELDS = ["No PO", "No SO"];
@@ -463,11 +469,13 @@ export default function SpbPoPage() {
         />
       </Content>
 
-      <CreateSpbPoDialog
-        open={openCreateModal}
-        onOpenChange={setOpenCreateModal}
-        onCreated={fetchList}
-      />
+      <MountWhenOpened open={openCreateModal}>
+        <CreateSpbPoDialog
+          open={openCreateModal}
+          onOpenChange={setOpenCreateModal}
+          onCreated={fetchList}
+        />
+      </MountWhenOpened>
 
       <Dialog open={modOpen} onOpenChange={setModOpen}>
         <DialogContent>

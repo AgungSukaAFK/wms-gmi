@@ -47,9 +47,15 @@ import {
   MapPin,
   Eye,
 } from "lucide-react";
-import { ConsignmentSoDetailSheet } from "@/components/consignment/consignment-so-detail-sheet";
 import { formatDate } from "@/lib/utils";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const ConsignmentSoDetailSheet = dynamic(() =>
+  import("@/components/consignment/consignment-so-detail-sheet").then((m) => m.ConsignmentSoDetailSheet),
+);
 
 const SORT_COLUMNS: Record<string, string> = {
   so_no: "so_no",
@@ -527,12 +533,14 @@ export default function ConsignmentSoPage() {
         />
       </Content>
 
-      <ConsignmentSoDetailSheet
-        soId={selectedId}
-        open={detailOpen}
-        onOpenChange={setDetailOpen}
-        onUpdate={fetchData}
-      />
+      <MountWhenOpened open={detailOpen}>
+        <ConsignmentSoDetailSheet
+          soId={selectedId}
+          open={detailOpen}
+          onOpenChange={setDetailOpen}
+          onUpdate={fetchData}
+        />
+      </MountWhenOpened>
     </>
   );
 }

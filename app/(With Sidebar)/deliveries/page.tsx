@@ -60,7 +60,6 @@ import {
   DELIVERY_TRACKING_ORDER,
 } from "@/components/delivery/delivery-tracking-control";
 import { SHIPMENT_LABEL } from "@/lib/shipment";
-import { DeliveryDetailSheet } from "@/components/delivery/delivery-detail-sheet";
 import { DatePickerString } from "@/components/date-picker-string";
 import Link from "next/link";
 import { formatDate } from "@/lib/utils";
@@ -69,6 +68,13 @@ import { MultiSelect } from "@/components/ui/multi-select";
 import { StatusBadge } from "@/components/status-badge";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
 import { getSessionUser } from "@/lib/supabase/session-user";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const DeliveryDetailSheet = dynamic(() =>
+  import("@/components/delivery/delivery-detail-sheet").then((m) => m.DeliveryDetailSheet),
+);
 
 const DELIVERY_SORT_COLUMNS: Record<string, string> = {
   dlv_kode: "dlv_kode",
@@ -727,12 +733,14 @@ export default function DeliveriesPage() {
         />
       </Content>
 
-      <DeliveryDetailSheet
-        deliveryId={selectedDeliveryId}
-        open={detailOpen}
-        onOpenChange={setDetailOpen}
-        onUpdate={fetchData}
-      />
+      <MountWhenOpened open={detailOpen}>
+        <DeliveryDetailSheet
+          deliveryId={selectedDeliveryId}
+          open={detailOpen}
+          onOpenChange={setDetailOpen}
+          onUpdate={fetchData}
+        />
+      </MountWhenOpened>
 
       {isModerator && bulkEditOpen && (
         <BulkEditDeliveryDialog

@@ -49,10 +49,16 @@ import {
   Calendar as CalendarIcon,
   Eye,
 } from "lucide-react";
-import { DoRegulerDetailSheet } from "@/components/do-reguler/do-reguler-detail-sheet";
 import { formatDate } from "@/lib/utils";
 import { StatusBadge } from "@/components/status-badge";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const DoRegulerDetailSheet = dynamic(() =>
+  import("@/components/do-reguler/do-reguler-detail-sheet").then((m) => m.DoRegulerDetailSheet),
+);
 
 const STATUS_LABELS: Record<string, string> = { completed: "Selesai" };
 
@@ -524,12 +530,14 @@ export default function DoRegulerPage() {
         />
       </Content>
 
-      <DoRegulerDetailSheet
-        doId={selectedId}
-        open={detailOpen}
-        onOpenChange={setDetailOpen}
-        onUpdate={fetchData}
-      />
+      <MountWhenOpened open={detailOpen}>
+        <DoRegulerDetailSheet
+          doId={selectedId}
+          open={detailOpen}
+          onOpenChange={setDetailOpen}
+          onUpdate={fetchData}
+        />
+      </MountWhenOpened>
     </>
   );
 }

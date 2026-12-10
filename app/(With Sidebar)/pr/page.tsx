@@ -59,7 +59,6 @@ import { BulkPrHistoryDialog } from "@/components/pr/bulk-pr-history-dialog";
 import { EditPrKodeDialog } from "@/components/pr/edit-pr-kode-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import Link from "next/link";
-import { PRDetailSheet } from "@/components/pr/pr-detail-sheet";
 import { DatePickerString } from "@/components/date-picker-string";
 import { completedFilterStatuses } from "@/lib/document-status";
 import { summarizeApprovals } from "@/lib/approval-progress";
@@ -99,6 +98,13 @@ import { RowActionsMenu } from "@/components/row-actions-menu";
 import { StickyHeaderTable } from "@/components/sticky-header-table";
 import { TablePaginationFooter } from "@/components/table-pagination-footer";
 import { getSessionUser } from "@/lib/supabase/session-user";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const PRDetailSheet = dynamic(() =>
+  import("@/components/pr/pr-detail-sheet").then((m) => m.PRDetailSheet),
+);
 
 const PR_SORT_COLUMNS: Record<string, string> = {
   pr_kode: "pr_kode",
@@ -1070,12 +1076,14 @@ export default function PRListPage() {
         />
       </Content>
 
-      <PRDetailSheet
-        prId={selectedPrId}
-        open={sheetOpen}
-        onOpenChange={setSheetOpen}
-        onUpdate={fetchPRs}
-      />
+      <MountWhenOpened open={sheetOpen}>
+        <PRDetailSheet
+          prId={selectedPrId}
+          open={sheetOpen}
+          onOpenChange={setSheetOpen}
+          onUpdate={fetchPRs}
+        />
+      </MountWhenOpened>
 
       {isModerator && bulkMode && (
         <BulkEditPrDialog

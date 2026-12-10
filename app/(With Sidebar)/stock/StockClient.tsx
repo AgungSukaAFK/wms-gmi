@@ -82,7 +82,6 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { useDebounce } from "use-debounce";
 import { useRouter, useSearchParams } from "next/navigation";
-import { StockDetailSheet } from "@/components/stock/stock-detail-sheet";
 import { cn, formatDate } from "@/lib/utils";
 import {
   type ActiveFilter,
@@ -107,6 +106,13 @@ import { useColumnOrder } from "@/hooks/use-column-order";
 import { SortableTableHead } from "@/components/ui/sortable-table-head";
 import { DatePickerString } from "@/components/date-picker-string";
 import { MultiSelect } from "@/components/ui/multi-select";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const StockDetailSheet = dynamic(() =>
+  import("@/components/stock/stock-detail-sheet").then((m) => m.StockDetailSheet),
+);
 
 // Status dihitung dalam cakupan gudang terpilih (atau semua gudang), lihat
 // search_stock_summary di migration 20261028100000.
@@ -2130,13 +2136,15 @@ export default function StockClient({
         </DialogContent>
       </Dialog>
 
-      <StockDetailSheet
-        partId={selectedPartId}
-        open={detailOpen}
-        onOpenChange={setDetailOpen}
-        onUpdate={() => router.refresh()}
-        highlightCabangIds={initialCabang.map(Number)}
-      />
+      <MountWhenOpened open={detailOpen}>
+        <StockDetailSheet
+          partId={selectedPartId}
+          open={detailOpen}
+          onOpenChange={setDetailOpen}
+          onUpdate={() => router.refresh()}
+          highlightCabangIds={initialCabang.map(Number)}
+        />
+      </MountWhenOpened>
     </>
   );
 }

@@ -60,7 +60,6 @@ import {
   exportSubtitle,
 } from "@/lib/excel-styled";
 import { MR_KATEGORI_OPTIONS } from "@/lib/mr-options";
-import { ShareStockDetailSheet } from "@/components/share-stock/share-stock-detail-sheet";
 import { DatePickerString } from "@/components/date-picker-string";
 import { MultiSelect } from "@/components/ui/multi-select";
 import { formatDate, toYmdLocal } from "@/lib/utils";
@@ -68,6 +67,13 @@ import { StatusBadge } from "@/components/status-badge";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
 import { toast } from "@/lib/toast";
 import { getSessionUser } from "@/lib/supabase/session-user";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const ShareStockDetailSheet = dynamic(() =>
+  import("@/components/share-stock/share-stock-detail-sheet").then((m) => m.ShareStockDetailSheet),
+);
 
 const STATUS_LABELS: Record<string, string> = { done: "Done", closed: "Closed" };
 
@@ -1102,12 +1108,14 @@ export default function ShareStockPage() {
         />
       </Content>
 
-      <ShareStockDetailSheet
-        mrId={selectedMrId}
-        open={detailOpen}
-        onOpenChange={setDetailOpen}
-        onUpdate={fetchData}
-      />
+      <MountWhenOpened open={detailOpen}>
+        <ShareStockDetailSheet
+          mrId={selectedMrId}
+          open={detailOpen}
+          onOpenChange={setDetailOpen}
+          onUpdate={fetchData}
+        />
+      </MountWhenOpened>
     </>
   );
 }

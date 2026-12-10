@@ -38,7 +38,6 @@ import {
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import Link from "next/link";
-import { PODetailSheet } from "@/components/po/po-detail-sheet";
 import { DatePickerString } from "@/components/date-picker-string";
 import { completedFilterStatuses } from "@/lib/document-status";
 import { summarizeApprovals } from "@/lib/approval-progress";
@@ -79,6 +78,13 @@ import { StickyHeaderTable } from "@/components/sticky-header-table";
 import { TablePaginationFooter } from "@/components/table-pagination-footer";
 import { poSoRefs } from "@/lib/so-reguler";
 import { getSessionUser } from "@/lib/supabase/session-user";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const PODetailSheet = dynamic(() =>
+  import("@/components/po/po-detail-sheet").then((m) => m.PODetailSheet),
+);
 
 const PO_SORT_COLUMNS: Record<string, string> = {
   po_kode: "po_kode",
@@ -1168,12 +1174,14 @@ export default function POListPage() {
         />
       </Content>
 
-      <PODetailSheet
-        poId={selectedPoId}
-        open={sheetOpen}
-        onOpenChange={setSheetOpen}
-        onUpdate={fetchPOs}
-      />
+      <MountWhenOpened open={sheetOpen}>
+        <PODetailSheet
+          poId={selectedPoId}
+          open={sheetOpen}
+          onOpenChange={setSheetOpen}
+          onUpdate={fetchPOs}
+        />
+      </MountWhenOpened>
     </>
   );
 }

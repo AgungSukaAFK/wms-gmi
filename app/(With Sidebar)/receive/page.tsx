@@ -74,10 +74,16 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import Link from "next/link";
-import { ReceiveDetailSheet } from "@/components/receive/receive-detail-sheet";
 import { DatePickerString } from "@/components/date-picker-string";
 import { MultiSelect } from "@/components/ui/multi-select";
 import { getSessionUser } from "@/lib/supabase/session-user";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const ReceiveDetailSheet = dynamic(() =>
+  import("@/components/receive/receive-detail-sheet").then((m) => m.ReceiveDetailSheet),
+);
 
 const RECEIVE_SORT_COLUMNS: Record<string, string> = {
   ri_kode: "ri_kode",
@@ -970,11 +976,13 @@ export default function ReceiveItemPage() {
         />
       </Content>
 
-      <ReceiveDetailSheet
-        receiveId={selectedReceiveId}
-        open={sheetOpen}
-        onOpenChange={handleSheetOpenChange}
-      />
+      <MountWhenOpened open={sheetOpen}>
+        <ReceiveDetailSheet
+          receiveId={selectedReceiveId}
+          open={sheetOpen}
+          onOpenChange={handleSheetOpenChange}
+        />
+      </MountWhenOpened>
     </>
   );
 }

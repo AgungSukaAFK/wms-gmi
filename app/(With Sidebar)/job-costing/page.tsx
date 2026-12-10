@@ -55,7 +55,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import Link from "next/link";
-import { JobCostingDetailSheet } from "@/components/job-costing/job-costing-detail-sheet";
 import { useAuthStore } from "@/stores/auth-store";
 import { toast } from "@/lib/toast";
 import { DatePickerString } from "@/components/date-picker-string";
@@ -66,6 +65,13 @@ import {
 } from "@/lib/document-status";
 import { formatDate } from "@/lib/utils";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import dynamic from "next/dynamic";
+import { MountWhenOpened } from "@/components/lazy/mount-when-opened";
+
+// Kode sheet/dialog baru diunduh saat pertama kali dibuka.
+const JobCostingDetailSheet = dynamic(() =>
+  import("@/components/job-costing/job-costing-detail-sheet").then((m) => m.JobCostingDetailSheet),
+);
 
 const JOB_SORT_COLUMNS: Record<string, string> = {
   job_kode: "job_kode",
@@ -343,12 +349,14 @@ export default function JobCostingListPage() {
 
   return (
     <>
-      <JobCostingDetailSheet
-        jobId={selectedJobId}
-        open={sheetOpen}
-        onOpenChange={setSheetOpen}
-        onRefresh={fetchJobs}
-      />
+      <MountWhenOpened open={sheetOpen}>
+        <JobCostingDetailSheet
+          jobId={selectedJobId}
+          open={sheetOpen}
+          onOpenChange={setSheetOpen}
+          onRefresh={fetchJobs}
+        />
+      </MountWhenOpened>
 
       <Content>
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
