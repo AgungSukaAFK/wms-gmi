@@ -201,6 +201,14 @@ export default function POListPage() {
   const [sheetOpen, setSheetOpen] = useState(false);
 
   const fetchUser = async () => {
+    // Daftar cabang tidak bergantung user -> dimulai bersamaan (.then()
+    // memicu request; query builder Supabase baru jalan saat di-then/await).
+    const cabangPromise = supabase
+      .from("cabang")
+      .select("id, nama_cabang")
+      .eq("is_active", true)
+      .order("nama_cabang")
+      .then((res) => res);
     const {
       data: { user },
     } = await supabase.auth.getUser();
@@ -225,11 +233,7 @@ export default function POListPage() {
         });
       }
     }
-    const { data: cabangData } = await supabase
-      .from("cabang")
-      .select("id, nama_cabang")
-      .eq("is_active", true)
-      .order("nama_cabang");
+    const { data: cabangData } = await cabangPromise;
     setAvailableCabang(cabangData || []);
   };
 

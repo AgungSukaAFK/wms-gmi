@@ -172,66 +172,59 @@ export default function PRDetailPage({
   const fetchDetails = async () => {
     setLoading(true);
     try {
-      const { data: prData } = await supabase
-        .from("prs")
-        .select("*, cabang(nama_cabang), profiles(nama), vendor:vendors!pr_vendor_id(vendor_name, vendor_no)")
-        .eq("id", prId)
-        .single();
+      const [{ data: prData }, { data: pItems }] = await Promise.all([
+        supabase
+          .from("prs")
+          .select("*, cabang(nama_cabang), profiles(nama), vendor:vendors!pr_vendor_id(vendor_name, vendor_no)")
+          .eq("id", prId)
+          .single(),
+        supabase.from("pr_items").select("*").eq("pr_id", prId).order("created_at"),
+      ]);
       setPr(prData);
-
-      const { data: pItems } = await supabase
-        .from("pr_items")
-        .select("*")
-        .eq("pr_id", prId)
-        .order("created_at");
       setPrItems(pItems || []);
 
       const prItemIds = (pItems || []).map((i: any) => i.id);
-      if (prItemIds.length > 0) {
-        // Termasuk PO Non-PR yang di-link manual (po_item_pr_links).
-        const map = await fetchPrItemPoCoverage(supabase, prItemIds);
-        setPoInfoByPrItem(map);
-      } else {
-        setPoInfoByPrItem({});
-      }
+      const mrIds = Array.from(
+        new Set((pItems || []).map((i: any) => i.mr_id).filter(Boolean)),
+      );
+      // Coverage PO (termasuk PO Non-PR yang di-link manual lewat
+      // po_item_pr_links), MR terkait, dan item share stock-nya bersamaan.
+      const [coverage, mrRes, mItemsRes] = await Promise.all([
+        prItemIds.length > 0 ? fetchPrItemPoCoverage(supabase, prItemIds) : Promise.resolve({}),
+        mrIds.length > 0
+          ? supabase.from("mrs").select("*, cabang(nama_cabang)").in("id", mrIds)
+          : null,
+        mrIds.length > 0
+          ? supabase
+              .from("mr_items")
+              .select("*")
+              .in("mr_id", mrIds)
+              .gt("qty_sharestock_total", 0)
+          : null,
+      ]);
+      setPoInfoByPrItem(coverage);
 
       if (pItems && pItems.length > 0) {
-        const mrIds = Array.from(
-          new Set(pItems.map((i: any) => i.mr_id).filter(Boolean)),
-        );
+        setLinkedMrs(mrRes?.data || []);
+        const mItems = mItemsRes?.data || [];
+        setSsItems(mItems);
 
-        const { data: mrData } = await supabase
-          .from("mrs")
-          .select("*, cabang(nama_cabang)")
-          .in("id", mrIds);
-        setLinkedMrs(mrData || []);
-
-        const { data: mItems } = await supabase
-          .from("mr_items")
-          .select("*")
-          .in("mr_id", mrIds)
-          .gt("qty_sharestock_total", 0);
-        setSsItems(mItems || []);
-
-        const { data: allocs } = await supabase
-          .from("mr_sharestock_allocations")
-          .select("*, cabang(nama_cabang)")
-          .in(
-            "mr_item_id",
-            (mItems || []).map((item: any) => item.id),
-          );
+        // Alokasi & delivery item share stock. Delivery difilter lewat
+        // delivery_items.mr_item_id (bukan deliveries.mr_id, yang cuma
+        // nyimpan MR pertama sebagai referensi utama) — satu delivery bisa
+        // berisi item dari beberapa MR sekaligus.
+        const ssItemIds = mItems.map((item: any) => item.id);
+        const [{ data: allocs }, { data: dItems }] = await Promise.all([
+          supabase
+            .from("mr_sharestock_allocations")
+            .select("*, cabang(nama_cabang)")
+            .in("mr_item_id", ssItemIds),
+          supabase
+            .from("delivery_items")
+            .select("*, deliveries!inner(dlv_kode, status)")
+            .in("mr_item_id", ssItemIds),
+        ]);
         setSsAllocations(allocs || []);
-
-        // Filter lewat delivery_items.mr_item_id (bukan deliveries.mr_id,
-        // yang cuma nyimpan MR pertama sebagai referensi utama) — satu
-        // delivery bisa berisi item dari beberapa MR sekaligus.
-        const { data: dItems } = await supabase
-          .from("delivery_items")
-          .select("*, deliveries!inner(dlv_kode, status)")
-          .in(
-            "mr_item_id",
-            (mItems || []).map((item: any) => item.id),
-          );
         setDeliveryRecords(dItems || []);
       }
     } catch (err) {

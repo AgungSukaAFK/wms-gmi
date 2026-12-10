@@ -312,6 +312,21 @@ export default function MaterialRequestPage() {
     });
 
   const fetchUser = async () => {
+    // Cabang & aturan level tidak bergantung user -> dimulai sekarang
+    // (.then() memicu request; query builder Supabase baru jalan saat
+    // di-then/await).
+    const cabangPromise = supabase
+      .from("cabang")
+      .select("id, nama_cabang")
+      .eq("is_active", true)
+      .order("nama_cabang")
+      .then((res) => res);
+    const rulesPromise = supabase
+      .from("mr_level_auto_rules")
+      .select("*")
+      .eq("id", 1)
+      .single()
+      .then((res) => res);
     const {
       data: { user },
     } = await supabase.auth.getUser();
@@ -335,19 +350,11 @@ export default function MaterialRequestPage() {
       }
     }
 
-    const { data: cabangData } = await supabase
-      .from("cabang")
-      .select("id, nama_cabang")
-      .eq("is_active", true)
-      .order("nama_cabang");
-
+    const [{ data: cabangData }, { data: rulesData }] = await Promise.all([
+      cabangPromise,
+      rulesPromise,
+    ]);
     setAvailableCabang(cabangData || []);
-
-    const { data: rulesData } = await supabase
-      .from("mr_level_auto_rules")
-      .select("*")
-      .eq("id", 1)
-      .single();
     if (rulesData) {
       setMrLevelAutoRules({
         pendingConvertStatuses: rulesData.pending_convert_statuses || ["pending"],
@@ -481,10 +488,13 @@ export default function MaterialRequestPage() {
       return;
     }
 
-    const { data: mrItemsData } = await supabase
-      .from("mr_items")
-      .select("mr_id, qty_request, qty_received, item_status")
-      .in("mr_id", mrIds);
+    const [{ data: mrItemsData }, { data: prItemsData }] = await Promise.all([
+      supabase
+        .from("mr_items")
+        .select("mr_id, qty_request, qty_received, item_status")
+        .in("mr_id", mrIds),
+      supabase.from("pr_items").select("id, mr_id").in("mr_id", mrIds),
+    ]);
 
     const qtyByMr = new Map<number, { req: number; recv: number }>();
     for (const item of mrItemsData || []) {
@@ -495,11 +505,6 @@ export default function MaterialRequestPage() {
       qtyByMr.set(item.mr_id, cur);
     }
 
-    const { data: prItemsData } = await supabase
-      .from("pr_items")
-      .select("id, mr_id")
-      .in("mr_id", mrIds);
-
     const prItemIdToMrId = new Map<number, number>();
     for (const pri of prItemsData || []) {
       prItemIdToMrId.set(pri.id, pri.mr_id);
@@ -507,12 +512,14 @@ export default function MaterialRequestPage() {
 
     const hasPoByMr = new Set<number>();
     const prItemIds = Array.from(prItemIdToMrId.keys());
-    for (let i = 0; i < prItemIds.length; i += 1000) {
-      const chunk = prItemIds.slice(i, i + 1000);
-      const { data: poItemsData } = await supabase
-        .from("po_items")
-        .select("pr_item_id")
-        .in("pr_item_id", chunk);
+    const chunks: number[][] = [];
+    for (let i = 0; i < prItemIds.length; i += 1000) chunks.push(prItemIds.slice(i, i + 1000));
+    const poResults = await Promise.all(
+      chunks.map((chunk) =>
+        supabase.from("po_items").select("pr_item_id").in("pr_item_id", chunk),
+      ),
+    );
+    for (const { data: poItemsData } of poResults) {
       for (const poi of poItemsData || []) {
         const mrId = prItemIdToMrId.get(poi.pr_item_id);
         if (mrId) hasPoByMr.add(mrId);

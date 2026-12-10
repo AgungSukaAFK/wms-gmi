@@ -169,81 +169,76 @@ export default function PODetailPage({
   const fetchDetails = async () => {
     setLoading(true);
     try {
-      const { data: poData } = await supabase
-        .from("pos")
-        .select(
-          `
-          id, po_kode, po_tanggal, po_estimasi, po_status, po_receive_status,
-          po_pic, po_pic_id, po_detail_status, po_payment_term, po_keterangan, approvals, created_at,
-          po_harga_termasuk_pajak, po_ppn_mode, po_ppn_rate, po_ppn_amount,
-          po_diskon_mode, po_diskon_value, po_ongkir, po_pph_type, po_pph_mode,
-          po_pph_rate, po_pph_amount, po_tax_mode, po_jenis, po_pr_referensi, so_id, so_reguler(id, so_kode), so_refs:po_items(so_reguler_items(so_reguler(id, so_kode))), po_currency, po_revision,
-          po_is_outstanding, cabang_id, cabang(nama_cabang),
-          prs(
-            id, pr_kode, cabang_id,
-            cabang(nama_cabang),
-            profiles(nama)
+      const [{ data: poData }, { data: items }] = await Promise.all([
+        supabase
+          .from("pos")
+          .select(
+            `
+            id, po_kode, po_tanggal, po_estimasi, po_status, po_receive_status,
+            po_pic, po_pic_id, po_detail_status, po_payment_term, po_keterangan, approvals, created_at,
+            po_harga_termasuk_pajak, po_ppn_mode, po_ppn_rate, po_ppn_amount,
+            po_diskon_mode, po_diskon_value, po_ongkir, po_pph_type, po_pph_mode,
+            po_pph_rate, po_pph_amount, po_tax_mode, po_jenis, po_pr_referensi, so_id, so_reguler(id, so_kode), so_refs:po_items(so_reguler_items(so_reguler(id, so_kode))), po_currency, po_revision,
+            po_is_outstanding, cabang_id, cabang(nama_cabang),
+            prs(
+              id, pr_kode, cabang_id,
+              cabang(nama_cabang),
+              profiles(nama)
+            )
+          `,
           )
-        `,
-        )
-        .eq("id", poId)
-        .single();
+          .eq("id", poId)
+          .single(),
+        supabase
+          .from("po_items")
+          .select(
+            "id, part_id, part_number, part_name, satuan, qty, harga, vendor_id, qty_received, qty_cancelled, cancel_reason, cancelled_by_nama, cancelled_at, item_detail_status, item_estimasi, item_status_note, item_status_updated_by_nama, item_status_updated_at, mr_id, pr_item_id, so_item_id, so_reguler_items(so_reguler(id, so_kode)), item_ppn_rate, item_pph_type, item_pph_rate, vendors(vendor_name)",
+          )
+          .eq("po_id", poId)
+          .order("vendor_id", { nullsFirst: false }),
+      ]);
 
       if (poData) setPo(poData);
-
-      const { data: items } = await supabase
-        .from("po_items")
-        .select(
-          "id, part_id, part_number, part_name, satuan, qty, harga, vendor_id, qty_received, qty_cancelled, cancel_reason, cancelled_by_nama, cancelled_at, item_detail_status, item_estimasi, item_status_note, item_status_updated_by_nama, item_status_updated_at, mr_id, pr_item_id, so_item_id, so_reguler_items(so_reguler(id, so_kode)), item_ppn_rate, item_pph_type, item_pph_rate, vendors(vendor_name)",
-        )
-        .eq("po_id", poId)
-        .order("vendor_id", { nullsFirst: false });
-
       setPoItems(items || []);
 
-      // Qty yang masih di RI menunggu approval (per item PO).
-      const itemIds = (items || []).map((i: any) => i.id);
-      if (itemIds.length > 0) {
-        const { data: pendingRows } = await supabase
-          .from("receive_items")
-          .select("po_item_id, qty, receives!inner(ri_status)")
-          .in("po_item_id", itemIds)
-          .eq("receives.ri_status", "open");
-        const pendingMap: Record<number, number> = {};
-        for (const r of pendingRows || []) {
-          pendingMap[r.po_item_id] = (pendingMap[r.po_item_id] || 0) + Number(r.qty || 0);
-        }
-        setPendingRiQty(pendingMap);
-      } else {
-        setPendingRiQty({});
-      }
       getPoEditAccess(Number(poId))
         .then((res) => setEditAccess({ mode: res.mode, reason: res.reason }))
         .catch(() => setEditAccess({ mode: null }));
 
+      // Qty yang masih di RI menunggu approval (per item PO) + PR sumber
+      // (lewat pr_items -> prs dalam satu query), bersamaan.
+      const itemIds = (items || []).map((i: any) => i.id);
       const prItemIds = Array.from(
         new Set((items || []).map((i: any) => i.pr_item_id).filter(Boolean)),
       );
-      if (prItemIds.length > 0) {
-        const { data: prItemRows } = await supabase
-          .from("pr_items")
-          .select("pr_id")
-          .in("id", prItemIds);
-        const prIds = Array.from(
-          new Set((prItemRows || []).map((r: any) => r.pr_id).filter(Boolean)),
-        );
-        if (prIds.length > 0) {
-          const { data: prsData } = await supabase
-            .from("prs")
-            .select("id, pr_kode, pr_convert_status, cabang(nama_cabang)")
-            .in("id", prIds);
-          setLinkedPrs(prsData || []);
-        } else {
-          setLinkedPrs([]);
-        }
-      } else {
-        setLinkedPrs([]);
+      const [pendingRes, prItemRes] = await Promise.all([
+        itemIds.length > 0
+          ? supabase
+              .from("receive_items")
+              .select("po_item_id, qty, receives!inner(ri_status)")
+              .in("po_item_id", itemIds)
+              .eq("receives.ri_status", "open")
+          : null,
+        prItemIds.length > 0
+          ? supabase
+              .from("pr_items")
+              .select("pr_id, prs(id, pr_kode, pr_convert_status, cabang(nama_cabang))")
+              .in("id", prItemIds)
+          : null,
+      ]);
+
+      const pendingMap: Record<number, number> = {};
+      for (const r of pendingRes?.data || []) {
+        pendingMap[r.po_item_id] = (pendingMap[r.po_item_id] || 0) + Number(r.qty || 0);
       }
+      setPendingRiQty(pendingMap);
+
+      const prById = new Map<number, any>();
+      for (const r of prItemRes?.data || []) {
+        const pr: any = Array.isArray(r.prs) ? r.prs[0] : r.prs;
+        if (pr?.id && !prById.has(pr.id)) prById.set(pr.id, pr);
+      }
+      setLinkedPrs(Array.from(prById.values()));
     } finally {
       setLoading(false);
     }

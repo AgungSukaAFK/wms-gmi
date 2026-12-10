@@ -220,49 +220,63 @@ export default function MRDetailPage({
     // Evaluasi freeze (lazy) sebelum memuat data agar status freeze terbaru
     // langsung tercermin di halaman.
     await evaluateMrFreeze(Number(mrId)).catch(() => {});
-    // Fetch MR primary data
-    const { data: mrData } = await supabase
-      .from("mrs")
-      .select(
-        "*, cabang(nama_cabang), manual_level_setter:profiles!manual_level_set_by(nama)",
-      )
-      .eq("id", mrId)
-      .single();
+    // Gelombang 1: semua yang cukup butuh mrId, diambil bersamaan.
+    const [{ data: mrData }, { data: itemsData }, { data: prsData }, { data: rulesData }] =
+      await Promise.all([
+        supabase
+          .from("mrs")
+          .select(
+            "*, cabang(nama_cabang), manual_level_setter:profiles!manual_level_set_by(nama)",
+          )
+          .eq("id", mrId)
+          .single(),
+        supabase.from("mr_items").select("*").eq("mr_id", mrId).order("created_at"),
+        supabase.from("pr_items").select("*, prs(pr_kode, pr_status)").eq("mr_id", mrId),
+        supabase.from("mr_level_auto_rules").select("*").eq("id", 1).single(),
+      ]);
 
     setMr(mrData);
-
-    // Fetch MR Items
-    const { data: itemsData } = await supabase
-      .from("mr_items")
-      .select("*")
-      .eq("mr_id", mrId)
-      .order("created_at");
-
     setItems(itemsData || []);
-
-    const { data: prsData } = await supabase
-      .from("pr_items")
-      .select("*, prs(pr_kode, pr_status)")
-      .eq("mr_id", mrId);
     setPrRecords(prsData || []);
 
-    // Cek apakah ada PO yang sudah dibuat dari PR-PR di atas (untuk level MR).
+    // Gelombang 2: yang butuh id PR item / MR item / part dari gelombang 1.
+    // Cek PO dari PR-PR di atas (untuk level MR); delivery terkait (filter
+    // lewat delivery_items.mr_item_id, bukan deliveries.mr_id yang cuma
+    // menyimpan MR pertama, karena satu delivery bisa berisi item beberapa
+    // MR); deadline & sumber alokasi share stock; stok per cabang tiap PN
+    // (panduan alokasi share stock).
     const prItemIds = (prsData || []).map((p: any) => p.id);
-    if (prItemIds.length > 0) {
-      const { count: poItemCount } = await supabase
-        .from("po_items")
-        .select("id", { count: "exact", head: true })
-        .in("pr_item_id", prItemIds);
-      setHasPo((poItemCount || 0) > 0);
-    } else {
-      setHasPo(false);
-    }
+    const itemIds = (itemsData || []).map((i: any) => i.id);
+    const partIds = Array.from(
+      new Set((itemsData || []).map((i: any) => i.part_id).filter(Boolean)),
+    );
+    const empty = Promise.resolve({ data: [] as any[], count: 0 });
+    const [poRes, { data: deliveriesData }, { data: allocDeadlines }, { data: stockData }] =
+      await Promise.all([
+        prItemIds.length > 0
+          ? supabase
+              .from("po_items")
+              .select("id", { count: "exact", head: true })
+              .in("pr_item_id", prItemIds)
+          : empty,
+        itemIds.length > 0
+          ? supabase
+              .from("delivery_items")
+              .select("*, deliveries!inner(dlv_kode, status, mr_id)")
+              .in("mr_item_id", itemIds)
+          : empty,
+        itemIds.length > 0
+          ? supabase
+              .from("mr_sharestock_allocations")
+              .select("mr_item_id, deadline, qty, cabang:source_cabang_id(nama_cabang)")
+              .in("mr_item_id", itemIds)
+          : empty,
+        partIds.length > 0
+          ? supabase.from("stock").select("part_id, cabang_id, qty").in("part_id", partIds)
+          : empty,
+      ]);
+    setHasPo((poRes.count || 0) > 0);
 
-    const { data: rulesData } = await supabase
-      .from("mr_level_auto_rules")
-      .select("*")
-      .eq("id", 1)
-      .single();
     if (rulesData) {
       setMrLevelAutoRules({
         pendingConvertStatuses: rulesData.pending_convert_statuses || ["pending"],
@@ -271,27 +285,10 @@ export default function MRDetailPage({
       });
     }
 
-    // Fetch related deliveries for Share Stock progress — filter lewat
-    // delivery_items.mr_item_id (bukan deliveries.mr_id, yang cuma nyimpan
-    // MR pertama sebagai referensi utama), karena satu delivery bisa berisi
-    // item dari beberapa MR sekaligus.
-    const mrItemIdsForDelivery = (itemsData || []).map((i: any) => i.id);
-    const { data: deliveriesData } =
-      mrItemIdsForDelivery.length > 0
-        ? await supabase
-            .from("delivery_items")
-            .select("*, deliveries!inner(dlv_kode, status, mr_id)")
-            .in("mr_item_id", mrItemIdsForDelivery)
-        : { data: [] };
     setDeliveryRecords(deliveriesData || []);
 
     // Deadline supply per item (dari alokasi share stock) untuk ditampilkan di list.
     if (itemsData && itemsData.length > 0) {
-      const itemIds = itemsData.map((i: any) => i.id);
-      const { data: allocDeadlines } = await supabase
-        .from("mr_sharestock_allocations")
-        .select("mr_item_id, deadline, qty, cabang:source_cabang_id(nama_cabang)")
-        .in("mr_item_id", itemIds);
       const dlMap: Record<number, string> = {};
       const srcMap: Record<number, { nama_cabang: string; qty: number }[]> =
         {};
@@ -326,15 +323,7 @@ export default function MRDetailPage({
       }));
       setAllocations(initialAllocations);
 
-      // Ambil stok per cabang untuk tiap PN (panduan alokasi share stock).
-      const partIds = Array.from(
-        new Set(itemsData.map((i: any) => i.part_id).filter(Boolean)),
-      );
       if (partIds.length > 0) {
-        const { data: stockData } = await supabase
-          .from("stock")
-          .select("part_id, cabang_id, qty")
-          .in("part_id", partIds);
         const map: Record<number, Record<number, number>> = {};
         (stockData || []).forEach((s: any) => {
           if (!map[s.part_id]) map[s.part_id] = {};

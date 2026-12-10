@@ -216,6 +216,14 @@ export default function ShareStockPage() {
   const [detailOpen, setDetailOpen] = useState(false);
 
   const fetchUserInfo = async () => {
+    // Daftar cabang tidak bergantung user -> dimulai bersamaan (.then()
+    // memicu request; query builder Supabase baru jalan saat di-then/await).
+    const cabangPromise = supabase
+      .from("cabang")
+      .select("id, nama_cabang")
+      .eq("is_active", true)
+      .order("nama_cabang")
+      .then((res) => res);
     const {
       data: { user },
     } = await supabase.auth.getUser();
@@ -238,11 +246,7 @@ export default function ShareStockPage() {
       }
     }
 
-    const { data: cabangData } = await supabase
-      .from("cabang")
-      .select("id, nama_cabang")
-      .eq("is_active", true)
-      .order("nama_cabang");
+    const { data: cabangData } = await cabangPromise;
     setAvailableCabang(cabangData || []);
   };
 
