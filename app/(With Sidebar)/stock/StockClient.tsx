@@ -34,7 +34,7 @@ import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { toast } from "@/lib/toast";
 import { useAuthStore } from "@/stores/auth-store";
-import * as XLSX from "xlsx";
+import type { WorkBook } from "xlsx";
 import {
   getStockMinMaxMeta,
   fetchStockMinMaxPage,
@@ -434,6 +434,7 @@ export default function StockClient({
         aoa.push(line);
       }
 
+      const XLSX = await import("xlsx");
       const wb = XLSX.utils.book_new();
       const ws = XLSX.utils.aoa_to_sheet(aoa);
       ws["!cols"] = header.map((_, i) =>
@@ -547,6 +548,7 @@ export default function StockClient({
         aoa.push([p.part_number, p.name, ...qtys, sum]);
       }
 
+      const XLSX = await import("xlsx");
       const wb = XLSX.utils.book_new();
       const ws = XLSX.utils.aoa_to_sheet(aoa);
       ws["!cols"] = header.map((_, i) =>
@@ -607,7 +609,8 @@ export default function StockClient({
       // 1. Parse & validasi struktur (client-side)
       setUpProgress({ phase: "Membaca file", done: 0, total: 0 });
       const buf = new Uint8Array(await uploadFile.arrayBuffer());
-      let wb: XLSX.WorkBook;
+      const XLSX = await import("xlsx");
+      let wb: WorkBook;
       try {
         wb = XLSX.read(buf, { type: "array" });
       } catch {
@@ -801,7 +804,8 @@ export default function StockClient({
       // Deskripsi Barang, <kolom per cabang>, SUM SOH.
       setSohUpProgress({ phase: "Membaca file", done: 0, total: 0 });
       const buf = new Uint8Array(await sohUploadFile.arrayBuffer());
-      let wb: XLSX.WorkBook;
+      const XLSX = await import("xlsx");
+      let wb: WorkBook;
       try {
         wb = XLSX.read(buf, { type: "array" });
       } catch {

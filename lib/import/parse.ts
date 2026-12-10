@@ -3,7 +3,7 @@
 // per sel dikumpulkan per baris. Cek antar-baris (dobel, header dokumen beda)
 // juga di sini supaya preview server hanya menerima baris yang formatnya benar.
 
-import * as XLSX from "xlsx";
+import type { WorkBook } from "xlsx";
 import type { ImportDefinition, ImportRow } from "./types";
 import { parseCell, keyOf } from "./values";
 import { META_SHEET } from "./template";
@@ -32,7 +32,8 @@ const SKIP_SHEETS = new Set(["PETUNJUK", "CONTOH", "DAFTAR", META_SHEET.toUpperC
 
 export async function parseImportFile(file: File, def: ImportDefinition): Promise<ParsedFile> {
   const res: ParsedFile = { sheetName: "", headerRow: 0, rows: [], rowErrors: new Map(), fatal: [], warnings: [] };
-  let wb: XLSX.WorkBook;
+  const XLSX = await import("xlsx");
+  let wb: WorkBook;
   try {
     wb = XLSX.read(await file.arrayBuffer(), { type: "array", cellDates: false });
   } catch {
