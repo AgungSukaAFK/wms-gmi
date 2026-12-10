@@ -54,6 +54,7 @@ import {
   getConsignmentPrDetail,
   updateConsignmentPr,
 } from "@/services/vendor-consignment-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type EditItem = {
   key: string;
@@ -135,7 +136,7 @@ export default function EditConsignmentPrPage() {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) {
         router.push("/auth/login");
         return;

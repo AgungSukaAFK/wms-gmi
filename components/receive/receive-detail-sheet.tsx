@@ -60,6 +60,7 @@ import { ModeratorEditLogPanel } from "@/components/moderator/moderator-edit-log
 import { CascadeDeleteDialog } from "@/components/moderator/cascade-delete-dialog";
 import { MRSignatureDialog } from "@/components/mr/mr-signature-dialog";
 import { StatusBadge } from "@/components/status-badge";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface ReceiveDetailSheetProps {
   receiveId: number | null;
@@ -120,7 +121,7 @@ export function ReceiveDetailSheet({
   const fetchCurrentUser = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (!user) {
       setCurrentUser(null);
       setIsModerator(false);

@@ -73,6 +73,7 @@ import {
   resolveConsignmentGrComplaint,
 } from "@/services/vendor-consignment-actions";
 import { ALASAN_LABEL, returStatusLabel } from "@/lib/vendor-consignment-labels";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 // Harus sama dengan kolom yang dicari di `filtered`.
 const GR_SEARCH_FIELDS = ["Kode GR", "Surat Jalan", "Kode PR", "Vendor"];
@@ -176,7 +177,7 @@ export default function ConsignmentGrPage() {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) return;
       const { data: roleRows } = await supabase.from("user_roles").select("roles(name)").eq("user_id", user.id);
       const roleNames = (roleRows || []).map((r: any) => r.roles?.name).filter(Boolean);

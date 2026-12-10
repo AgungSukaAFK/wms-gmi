@@ -41,6 +41,7 @@ import { DatePickerString } from "@/components/date-picker-string";
 import { toYmdLocal } from "@/lib/utils";
 import { canCreateMR } from "@/lib/mr-permissions";
 import { useGoBack } from "@/hooks/use-go-back";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 function addMonths(ymd: string, months: number): string {
   const d = new Date(ymd);
@@ -80,7 +81,7 @@ export default function CreateScheduledMRPage() {
       setInitialLoading(true);
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) {
         router.push("/auth/login");
         return;

@@ -70,6 +70,7 @@ import {
   deleteConsignmentPenerimaan,
   resolveComplaintItem,
 } from "@/services/consignment-penerimaan-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 // Harus sama dengan kolom yang dicari di `filtered`.
 const PENERIMAAN_SEARCH_FIELDS = ["No. Penerimaan", "No. IK", "Customer"];
@@ -157,7 +158,7 @@ export default function ConsignmentPenerimaanPage() {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (user) {
         const { data: roleRows } = await supabase
           .from("user_roles")

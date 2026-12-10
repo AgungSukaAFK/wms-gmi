@@ -54,6 +54,7 @@ import { useConfirmDialog } from "@/components/confirm-dialog";
 import { ConsignmentSoHistory } from "@/components/consignment/consignment-so-history";
 import { ConsignmentSoItemsDialog } from "@/components/consignment/consignment-so-items-dialog";
 import { Textarea } from "@/components/ui/textarea";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const NO_SITE = "none";
 
@@ -97,7 +98,7 @@ export function ConsignmentSoDetailSheet({
     setLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: profile } = await supabase
         .from("profiles")

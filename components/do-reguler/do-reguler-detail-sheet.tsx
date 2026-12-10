@@ -50,6 +50,7 @@ import {
   cancelDoReguler,
 } from "@/services/do-reguler-actions";
 import { useConfirmDialog } from "@/components/confirm-dialog";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const TRACKING_ORDER = [
   "created",
@@ -107,7 +108,7 @@ export function DoRegulerDetailSheet({
     setLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: profile } = await supabase
         .from("profiles")

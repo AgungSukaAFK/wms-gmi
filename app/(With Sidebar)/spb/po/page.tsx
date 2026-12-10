@@ -58,6 +58,7 @@ import { CreateSpbPoDialog } from "@/components/spb/create-spb-po-dialog";
 import { getSpbPoList, updateSpbPo } from "@/services/spb-actions";
 import { formatDate, ymdToLocalStartIso } from "@/lib/utils";
 import { createClient } from "@/lib/supabase/client";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 // Harus sama dengan kolom yang dicari di service list.
 const SPB_PO_SEARCH_FIELDS = ["No PO", "No SO"];
@@ -218,7 +219,7 @@ export default function SpbPoPage() {
     const loadUser = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (user?.id) {
         const { data: roleRows } = await supabase
           .from("user_roles")

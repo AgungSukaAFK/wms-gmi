@@ -67,6 +67,7 @@ import { formatDate, toYmdLocal } from "@/lib/utils";
 import { StatusBadge } from "@/components/status-badge";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
 import { toast } from "@/lib/toast";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const STATUS_LABELS: Record<string, string> = { done: "Done", closed: "Closed" };
 
@@ -226,7 +227,7 @@ export default function ShareStockPage() {
       .then((res) => res);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: profile } = await supabase
         .from("profiles")

@@ -78,6 +78,7 @@ import {
 } from "@/lib/po-item-status";
 import { poSoRefs } from "@/lib/so-reguler";
 import { isNonPrPoItem, poHasNonPrItems } from "@/lib/po-non-pr";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const STATUS_LABELS = PO_STATUS_LABELS;
 
@@ -146,7 +147,7 @@ export function PODetailSheet({
   const fetchCurrentUser = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       setCurrentUser(user);
       const { data: profile } = await supabase

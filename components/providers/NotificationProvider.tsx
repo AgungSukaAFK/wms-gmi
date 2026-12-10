@@ -18,6 +18,7 @@ import {
 } from "@/services/notification-actions";
 import { playSound, unlockAudio } from "@/lib/notifications/sound";
 import { useNotifSettings } from "@/hooks/use-notif-settings";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type NotificationContextType = {
   unreadCount: number;
@@ -62,7 +63,7 @@ export function NotificationProvider({
   const fetchNotifications = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (!user) return;
 
     const { data } = await supabase

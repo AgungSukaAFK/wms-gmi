@@ -51,6 +51,7 @@ import {
 } from "lucide-react";
 import type { PlanningSupply } from "@/type";
 import { businessToday } from "@/lib/business-date";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const SORT_ACCESSORS: Record<string, (r: PlanningSupply) => string | number> = {
   part_number: (r) => r.part_number || "",
@@ -152,7 +153,7 @@ export default function PlanningSupplyPage() {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) return;
 
       const { data: prof } = await supabase

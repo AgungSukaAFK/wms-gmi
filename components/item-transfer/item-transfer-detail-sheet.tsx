@@ -43,6 +43,7 @@ import {
   rejectItemTransfer,
   finalizeItemTransfer,
 } from "@/services/item-transfer-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface Props {
   itId: number | null;
@@ -75,7 +76,7 @@ export function ItemTransferDetailSheet({
     setLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: profile } = await supabase
         .from("profiles")

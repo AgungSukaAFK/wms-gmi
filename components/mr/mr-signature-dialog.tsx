@@ -27,6 +27,7 @@ import { toast } from "@/lib/toast";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { verifySignaturePassword } from "@/services/signature-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface Signature {
   id: string;
@@ -55,7 +56,7 @@ export function MRSignatureDialog({
 
   const fetchSignatures = async () => {
     setLoading(true);
-    const { data: { user } } = await supabase.auth.getUser();
+    const { data: { user } } = await getSessionUser(supabase);
     if (!user) return;
 
     const { data, error } = await supabase

@@ -75,6 +75,7 @@ import {
   spbBaseStatusClass,
   spbCompletingStatusClass,
 } from "@/lib/spb-status";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type SpbReportRow = {
   spb_id?: number | string | null;
@@ -438,7 +439,7 @@ export default function SpbReportPage() {
     const fetchRole = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) return;
       const { data: roleRows } = await supabase
         .from("user_roles")

@@ -41,6 +41,7 @@ import { toYmdLocal } from "@/lib/utils";
 import { VendorPicker, type VendorOption } from "@/components/vendor-consignment/vendor-picker";
 import { UnitPicker, type UnitOption } from "@/components/units/unit-picker";
 import { orIlikePattern, orIlikePrefixPattern } from "@/lib/supabase/search-filter";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type Barang = {
   id: number;
@@ -148,7 +149,7 @@ export default function SpbCreatePage() {
     setMasterLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
 
     if (!user) {
       toast.error("User tidak ditemukan.");

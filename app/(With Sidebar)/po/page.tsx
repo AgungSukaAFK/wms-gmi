@@ -78,6 +78,7 @@ import { RowActionsMenu } from "@/components/row-actions-menu";
 import { StickyHeaderTable } from "@/components/sticky-header-table";
 import { TablePaginationFooter } from "@/components/table-pagination-footer";
 import { poSoRefs } from "@/lib/so-reguler";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const PO_SORT_COLUMNS: Record<string, string> = {
   po_kode: "po_kode",
@@ -211,7 +212,7 @@ export default function POListPage() {
       .then((res) => res);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: profile } = await supabase
         .from("profiles")

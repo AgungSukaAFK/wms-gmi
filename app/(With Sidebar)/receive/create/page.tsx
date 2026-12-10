@@ -68,6 +68,7 @@ import {
   poItemReceiveLock,
   resolveNonPrReceiveCabang,
 } from "@/lib/po-non-pr";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface ReceiveItem {
   po_item_id: number;
@@ -209,7 +210,7 @@ export default function CreateReceivePage() {
   const fetchUser = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (!user) {
       router.push("/auth/login");
       return;

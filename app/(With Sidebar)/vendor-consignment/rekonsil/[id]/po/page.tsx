@@ -36,6 +36,7 @@ import { PO_CURRENCY_OPTIONS, formatPoMoney, type PoCurrency } from "@/lib/po-cu
 import { getRekonsilPoPreview } from "@/services/vendor-consignment-actions";
 import { createPurchaseOrder } from "@/services/procurement-actions";
 import { useGoBack } from "@/hooks/use-go-back";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 export default function RekonsilPoPage() {
   const params = useParams<{ id: string }>();
@@ -68,7 +69,7 @@ export default function RekonsilPoPage() {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) return router.push("/auth/login");
       const { data: profile } = await supabase
         .from("profiles")

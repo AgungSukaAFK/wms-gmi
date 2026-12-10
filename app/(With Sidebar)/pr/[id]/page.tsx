@@ -81,6 +81,7 @@ import {
 } from "@/lib/pr-po-coverage";
 import { StatusBadge } from "@/components/status-badge";
 import { isConsignmentManager } from "@/lib/vendor-consignment-roles";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 export default function PRDetailPage({
   params,
@@ -147,7 +148,7 @@ export default function PRDetailPage({
   const fetchCurrentUser = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       setCurrentUser(user);
       const { data: roleRows } = await supabase

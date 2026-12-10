@@ -66,6 +66,7 @@ import {
   getConsignmentIkList,
   deleteConsignmentIk,
 } from "@/services/consignment-ik-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 // Tujuan IK: site customer (IK baru) atau gudang cabang (IK lama).
 const tujuanIk = (ik: any) => ik?.ke_site_name || ik?.cabang_tujuan?.nama_cabang || "-";
@@ -152,7 +153,7 @@ export default function ConsignmentIkPage() {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (user) {
         const { data: roleRows } = await supabase
           .from("user_roles")

@@ -92,6 +92,7 @@ import { RowActionsMenu } from "@/components/row-actions-menu";
 import { StickyHeaderTable } from "@/components/sticky-header-table";
 import { TablePaginationFooter } from "@/components/table-pagination-footer";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const MR_SORT_COLUMNS: Record<string, string> = {
   mr_kode: "mr_kode",
@@ -329,7 +330,7 @@ export default function MaterialRequestPage() {
       .then((res) => res);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: profile } = await supabase
         .from("profiles")

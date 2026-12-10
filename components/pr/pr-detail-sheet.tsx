@@ -87,6 +87,7 @@ import {
   type PrItemPoCoverage,
 } from "@/lib/pr-po-coverage";
 import { StatusBadge } from "@/components/status-badge";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface PRDetailSheetProps {
   prId: string | number | null;
@@ -158,7 +159,7 @@ export function PRDetailSheet({
   const fetchCurrentUser = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       setCurrentUser(user);
       const { data: roleRows } = await supabase

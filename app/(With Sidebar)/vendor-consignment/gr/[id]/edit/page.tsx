@@ -18,6 +18,7 @@ import { isConsignmentManager } from "@/lib/vendor-consignment-roles";
 import { ALASAN_OPTIONS } from "@/lib/vendor-consignment-labels";
 import { getConsignmentGrDetail, updateConsignmentGr } from "@/services/vendor-consignment-actions";
 import { useGoBack } from "@/hooks/use-go-back";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface EditLine {
   id: number;
@@ -58,7 +59,7 @@ export default function EditConsignmentGrPage() {
     const run = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (user) {
         const { data: roleRows } = await supabase.from("user_roles").select("roles(name)").eq("user_id", user.id);
         setAllowed(isConsignmentManager((roleRows || []).map((r: any) => r.roles?.name).filter(Boolean)));

@@ -98,6 +98,7 @@ import { ListSearchInput } from "@/components/list-search-input";
 import { RowActionsMenu } from "@/components/row-actions-menu";
 import { StickyHeaderTable } from "@/components/sticky-header-table";
 import { TablePaginationFooter } from "@/components/table-pagination-footer";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const PR_SORT_COLUMNS: Record<string, string> = {
   pr_kode: "pr_kode",
@@ -279,7 +280,7 @@ export default function PRListPage() {
       .then((res) => res);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: profile } = await supabase
         .from("profiles")

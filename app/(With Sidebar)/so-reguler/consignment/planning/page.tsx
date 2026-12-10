@@ -40,6 +40,7 @@ import {
   type IkPlanRow,
   type PlanProgress,
 } from "@/lib/consignment-plan";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const SEARCH_FIELDS = ["Kode Planning", "No. PO", "No. SO", "Part Number", "PN Cust"];
 
@@ -108,7 +109,7 @@ export default function ConsignmentIkPlanningPage() {
   };
 
   useEffect(() => {
-    supabase.auth.getUser().then(async ({ data: { user } }) => {
+    getSessionUser(supabase).then(async ({ data: { user } }) => {
       if (!user) return;
       const { data } = await supabase.from("user_roles").select("roles(name)").eq("user_id", user.id);
       setCanPlan(isIkPlanner((data || []).map((r: any) => r.roles?.name).filter(Boolean)));

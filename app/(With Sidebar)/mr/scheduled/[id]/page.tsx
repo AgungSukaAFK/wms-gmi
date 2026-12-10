@@ -45,6 +45,7 @@ import Link from "next/link";
 import { CascadeDeleteDialog } from "@/components/moderator/cascade-delete-dialog";
 import { useGoBack } from "@/hooks/use-go-back";
 import { StatusBadge } from "@/components/status-badge";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const PRIORITY_COLOR: Record<string, string> = {
   P1: "text-destructive border-destructive/30 bg-destructive/10",
@@ -100,7 +101,7 @@ export default function ScheduledMRDetailPage() {
     const fetchUser = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       setCurrentUser(user);
       if (user) {
         const { data: roleRows } = await supabase

@@ -17,6 +17,7 @@ import {
 import { formatPoMoney, normalizePoCurrency } from "@/lib/po-currency";
 import { useGoBack } from "@/hooks/use-go-back";
 import { poSoRefs } from "@/lib/so-reguler";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 export default function POPrintPage() {
   const { id } = useParams();
@@ -39,7 +40,7 @@ export default function POPrintPage() {
 
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: profile } = await supabase
         .from("profiles")

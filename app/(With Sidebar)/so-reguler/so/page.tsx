@@ -56,6 +56,7 @@ import {
 import { SoStatusBadge } from "@/components/so-reguler/so-status-badge";
 import { CustomerInfoPopover } from "@/components/customers/customer-info-popover";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const SORT_COLUMNS: Record<string, string> = {
   so_kode: "so_kode",
@@ -149,7 +150,7 @@ export default function SoRegulerPage() {
   const setLimit = (n: number) => urlState.set({ limit: n === 25 ? "" : n });
 
   useEffect(() => {
-    supabase.auth.getUser().then(async ({ data: { user } }) => {
+    getSessionUser(supabase).then(async ({ data: { user } }) => {
       if (!user) return;
       const { data } = await supabase
         .from("user_roles")

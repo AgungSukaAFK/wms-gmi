@@ -97,6 +97,7 @@ import {
 import { StockOutModeratorEditDialog } from "@/components/moderator/stock-out-moderator-edit-dialog";
 import { cn, formatDate, ymdToLocalStartIso } from "@/lib/utils";
 import { createClient } from "@/lib/supabase/client";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type DoOption = {
   id: number;
@@ -357,7 +358,7 @@ export default function SpbInvoicePage() {
     const loadUser = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (user?.id) {
         setUserId(user.id);
         const { data: roleRows } = await supabase

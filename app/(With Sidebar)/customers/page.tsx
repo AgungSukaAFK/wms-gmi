@@ -65,6 +65,7 @@ import {
   updateCustomer,
 } from "@/services/master-actions";
 import { CustomerSitesDialog } from "@/components/customers/customer-sites-dialog";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const CUSTOMER_SORT_COLUMNS: Record<string, string> = {
   customer_name: "customer_name",
@@ -169,7 +170,7 @@ export default function CustomersPage() {
   const fetchRBAC = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
 
     if (!user) {
       setCanWrite(false);

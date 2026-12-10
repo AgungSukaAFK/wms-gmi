@@ -75,6 +75,7 @@ import { getConsignmentMrOutstanding } from "@/services/vendor-consignment-actio
 import { VendorPicker, type VendorOption } from "@/components/vendor-consignment/vendor-picker";
 import { useGoBack } from "@/hooks/use-go-back";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface ITItem {
   part_id: number;
@@ -197,7 +198,7 @@ export default function CreateItemTransferPage() {
       setInitialLoading(true);
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) {
         router.push("/auth/login");
         return;

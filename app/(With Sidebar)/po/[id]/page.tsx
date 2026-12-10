@@ -86,6 +86,7 @@ import { PoOutstandingPanel } from "@/components/po/po-outstanding-panel";
 import { StatusBadge } from "@/components/status-badge";
 import { poSoRefs } from "@/lib/so-reguler";
 import { isNonPrPoItem, poHasNonPrItems } from "@/lib/po-non-pr";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const STATUS_LABELS = PO_STATUS_LABELS;
 
@@ -147,7 +148,7 @@ export default function PODetailPage({
   const fetchCurrentUser = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       setCurrentUser(user);
       const { data: profile } = await supabase

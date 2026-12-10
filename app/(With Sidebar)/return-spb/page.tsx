@@ -61,6 +61,7 @@ import {
 import { StockOutModeratorEditDialog } from "@/components/moderator/stock-out-moderator-edit-dialog";
 import { createClient } from "@/lib/supabase/client";
 import { formatDate } from "@/lib/utils";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 // Harus sama dengan kolom yang dicari di getReturnSpbList.
 const RETURN_SEARCH_FIELDS = ["Kode Return"];
@@ -243,7 +244,7 @@ export default function ReturnSpbPage() {
     const loadUser = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (user?.id) {
         setUserId(user.id);
         const { data: roleRows } = await supabase

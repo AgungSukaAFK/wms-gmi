@@ -14,6 +14,7 @@ import {
   reportFrozenMrItem,
   resolveMrItemFreeze,
 } from "@/services/freeze-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface Props {
   mrItemId: number;
@@ -38,7 +39,7 @@ export function MrItemFreezePanel({ mrItemId, currentUserId, onChanged }: Props)
     setLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: roleRows } = await supabase
         .from("user_roles")

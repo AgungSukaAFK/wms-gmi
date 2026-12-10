@@ -48,6 +48,7 @@ import {
 import { useDebounce } from "use-debounce";
 import { cn, ymdToLocalStartIso } from "@/lib/utils";
 import { createClient } from "@/lib/supabase/client";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type SpbOption = { id: number; spb_no: string; spb_status: string };
 type ReturnableRow = {
@@ -101,7 +102,7 @@ export default function ReturnSpbCreatePage() {
     const dd = String(today.getDate()).padStart(2, "0");
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
 
     if (!user) return;
 

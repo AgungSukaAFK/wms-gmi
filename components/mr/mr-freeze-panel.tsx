@@ -21,6 +21,7 @@ import {
 } from "@/services/freeze-actions";
 import { businessToday } from "@/lib/business-date";
 import { formatDateTime } from "@/lib/utils";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface MrFreezePanelProps {
   mrId: number;
@@ -51,7 +52,7 @@ export function MrFreezePanel({
     setLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: roleRows } = await supabase
         .from("user_roles")

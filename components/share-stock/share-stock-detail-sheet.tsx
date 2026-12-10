@@ -51,6 +51,7 @@ import { cn } from "@/lib/utils";
 import { Label } from "@/components/ui/label";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { StatusBadge } from "@/components/status-badge";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const STATUS_LABELS: Record<string, string> = { done: "Done", closed: "Closed" };
 
@@ -76,7 +77,7 @@ export function ShareStockDetailSheet({
   // Bypass & ubah status manual khusus moderator/admin (server juga menolak).
   const [isModeratorOrAdmin, setIsModeratorOrAdmin] = useState(false);
   useEffect(() => {
-    supabase.auth.getUser().then(async ({ data: { user } }) => {
+    getSessionUser(supabase).then(async ({ data: { user } }) => {
       if (!user) return;
       const { data } = await supabase
         .from("user_roles")

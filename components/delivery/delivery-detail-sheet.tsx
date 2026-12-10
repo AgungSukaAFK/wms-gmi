@@ -57,6 +57,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { normalizeDocumentStatus } from "@/lib/document-status";
 import { ModeratorEditLogPanel } from "@/components/moderator/moderator-edit-log-panel";
 import { StatusBadge } from "@/components/status-badge";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface DeliveryDetailSheetProps {
   deliveryId: number | null;
@@ -100,7 +101,7 @@ export function DeliveryDetailSheet({
     const fetchCurrentUser = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       setCurrentUserId(user?.id || "");
       if (user) {
         const { data: profile } = await supabase

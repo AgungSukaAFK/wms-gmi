@@ -89,6 +89,7 @@ import {
   reopenRekonsil,
   updateRekonsilBilling,
 } from "@/services/vendor-consignment-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 // Feedback rekonsil maksimal H+3 dari tanggal rekonsil (flowchart).
 function feedbackDeadline(rkTanggal: string) {
@@ -201,7 +202,7 @@ export default function RekonsilPage() {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) return;
       setUserId(user.id);
       const { data: roleRows } = await supabase.from("user_roles").select("roles(name)").eq("user_id", user.id);

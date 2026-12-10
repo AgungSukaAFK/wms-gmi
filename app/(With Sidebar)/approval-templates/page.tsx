@@ -44,6 +44,7 @@ import { useColumnOrder } from "@/hooks/use-column-order";
 import { useUrlListState } from "@/hooks/use-url-list-state";
 import { useUrlSearchInput } from "@/hooks/use-url-search-input";
 import { MultiSelect } from "@/components/ui/multi-select";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 
 const TEMPLATE_SORT_COLUMNS: Record<string, string> = {
@@ -129,7 +130,7 @@ export default function ApprovalTemplatesPage() {
     if (!userProfile) {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (user) {
         const { data: profile } = await supabase
           .from("profiles")

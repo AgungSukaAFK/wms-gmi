@@ -94,6 +94,7 @@ import {
 } from "@/lib/mr-level";
 import { StatusBadge } from "@/components/status-badge";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const STATUS_LABELS: Record<string, string> = { done: "Done", closed: "Closed" };
 
@@ -193,7 +194,7 @@ export default function MRDetailPage({
   const fetchUser = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     setCurrentUser(user);
     if (user) {
       const { data: roleRows } = await supabase

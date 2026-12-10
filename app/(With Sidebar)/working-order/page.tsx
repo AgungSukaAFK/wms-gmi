@@ -56,6 +56,7 @@ import {
 } from "lucide-react";
 import { getWorkingOrderList } from "@/services/working-order-actions";
 import { canManageWoFormula } from "@/lib/wo-formula-permissions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const STATUS_VARIANT: Record<string, "default" | "secondary" | "destructive" | "outline"> = {
   "Pending Approval": "secondary",
@@ -143,7 +144,7 @@ export default function WorkingOrderListPage() {
     setLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: roleRows } = await supabase
         .from("user_roles")

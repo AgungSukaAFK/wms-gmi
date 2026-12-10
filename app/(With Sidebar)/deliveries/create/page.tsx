@@ -66,6 +66,7 @@ import {
 import { SignatureSelector } from "@/components/delivery/signature-selector";
 import { DatePickerString } from "@/components/date-picker-string";
 import { useGoBack } from "@/hooks/use-go-back";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface DeliveryItem {
   mr_item_id?: number;
@@ -149,7 +150,7 @@ export default function CreateDeliveryPage() {
     setInitialLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (!user) {
       router.push("/auth/login");
       return;

@@ -48,6 +48,7 @@ import { toYmdLocal } from "@/lib/utils";
 import { canCreateMR } from "@/lib/mr-permissions";
 import { useGoBack } from "@/hooks/use-go-back";
 import { MR_KATEGORI_OPTIONS } from "@/lib/mr-options";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 export default function CreateMRPage() {
   const router = useRouter();
@@ -83,7 +84,7 @@ export default function CreateMRPage() {
       setInitialLoading(true);
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) {
         router.push("/auth/login");
         return;

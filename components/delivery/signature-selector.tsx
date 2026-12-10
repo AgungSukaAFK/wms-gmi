@@ -25,6 +25,7 @@ import { Label } from "@/components/ui/label";
 import { verifySignaturePassword } from "@/services/signature-actions";
 import Link from "next/link";
 import { toast } from "@/lib/toast";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface SignatureSelectorProps {
   value: string;
@@ -64,7 +65,7 @@ export function SignatureSelector({ value, onChange }: SignatureSelectorProps) {
     try {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) return;
 
       const { data } = await supabase

@@ -75,6 +75,7 @@ import {
   BulkEditVendorDialog,
   type BulkEditVendorRow,
 } from "@/components/vendors/bulk-edit-vendor-dialog";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 250, 500, 1000];
 
@@ -201,7 +202,7 @@ export default function VendorsPage() {
   const fetchRBAC = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
 
     if (!user) {
       setCanWrite(false);

@@ -68,6 +68,7 @@ import {
   getConsignmentStockList,
   moveConsignmentStock,
 } from "@/services/vendor-consignment-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const MOVE_LABEL: Record<string, { label: string; tone: string }> = {
   GR: { label: "GR Konsinyasi", tone: "bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300" },
@@ -234,7 +235,7 @@ export default function ConsignmentStockPage() {
       setCabangs(cabangData || []);
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) return;
       const { data: roleRows } = await supabase.from("user_roles").select("roles(name)").eq("user_id", user.id);
       const roleNames = (roleRows || []).map((r: any) => r.roles?.name).filter(Boolean);

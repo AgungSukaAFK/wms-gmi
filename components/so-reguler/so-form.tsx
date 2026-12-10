@@ -75,6 +75,7 @@ import {
 } from "@/components/so-reguler/so-item-table";
 import { useConfirmDialog } from "@/components/confirm-dialog";
 import { useGoBack } from "@/hooks/use-go-back";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type CustomerOption = {
   id: number;
@@ -223,7 +224,7 @@ export function SoForm({ editSoId }: { editSoId?: number }) {
       setInitialLoading(true);
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) {
         router.push("/auth/login");
         return;

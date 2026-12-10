@@ -32,6 +32,7 @@ import {
 } from "@/services/consignment-ik-plan-actions";
 import { daysToDue, isDefaultPlanCabang, isIkPlanner } from "@/lib/consignment-plan";
 import { ArrowRight, CalendarRange, ChevronLeft, Loader2, Search, Truck, UsersRound } from "lucide-react";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type RowState = { checked: boolean; qty: number; siteId: string; notes: string };
 
@@ -66,7 +67,7 @@ export default function CreateIkPlanningPage() {
   const [selectedOnly, setSelectedOnly] = useState(false);
 
   useEffect(() => {
-    supabase.auth.getUser().then(async ({ data: { user } }) => {
+    getSessionUser(supabase).then(async ({ data: { user } }) => {
       if (!user) return setAllowed(false);
       const { data } = await supabase.from("user_roles").select("roles(name)").eq("user_id", user.id);
       setAllowed(isIkPlanner((data || []).map((r: any) => r.roles?.name).filter(Boolean)));

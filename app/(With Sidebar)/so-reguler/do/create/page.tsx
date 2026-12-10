@@ -66,6 +66,7 @@ import {
 } from "@/lib/so-reguler";
 import { useGoBack } from "@/hooks/use-go-back";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface DOItem {
   part_id: number;
@@ -154,7 +155,7 @@ function CreateDoRegulerForm() {
       setInitialLoading(true);
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) {
         router.push("/auth/login");
         return;

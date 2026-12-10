@@ -47,6 +47,7 @@ import { Badge } from "@/components/ui/badge";
 import type { UserSignature } from "@/type";
 import { createClient } from "@/lib/supabase/client";
 import { formatDate } from "@/lib/utils";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const MAX_SIGNATURES = 6;
 
@@ -86,7 +87,7 @@ export default function SignatureManagerPage() {
     const supabase = createClient();
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: profile } = await supabase
         .from("profiles")

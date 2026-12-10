@@ -13,6 +13,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Badge } from "@/components/ui/badge";
 import { Loader2, SlidersHorizontal } from "lucide-react";
 import { toast } from "@/lib/toast";
+import { getSessionUser } from "@/lib/supabase/session-user";
 import {
   computeMrAutoBucket,
   MR_AUTO_BUCKET_LABEL,
@@ -50,7 +51,7 @@ export default function MrLevelSettingsPage() {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (user) {
         const { data: profile } = await supabase
           .from("profiles")

@@ -41,6 +41,7 @@ import {
   getConsignmentReturDocs,
   getConsignmentReturList,
 } from "@/services/vendor-consignment-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const HEAD = "text-[10px] font-black uppercase text-muted-foreground";
 
@@ -101,7 +102,7 @@ export default function ConsignmentReturPage() {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) return;
       setUserId(user.id);
       const { data: roleRows } = await supabase.from("user_roles").select("roles(name)").eq("user_id", user.id);

@@ -105,6 +105,7 @@ import {
 import { PoMoneyInput } from "@/components/po/po-money-input";
 import { useConfirmDialog } from "@/components/confirm-dialog";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type Step = 1 | 2 | 3;
 
@@ -534,7 +535,7 @@ export function PoForm({ editPoId }: { editPoId?: number } = {}) {
   const fetchUser = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (!user) {
       router.push("/auth/login");
       return;

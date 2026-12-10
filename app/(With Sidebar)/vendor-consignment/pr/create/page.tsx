@@ -50,6 +50,7 @@ import { VendorPicker, type VendorOption } from "@/components/vendor-consignment
 import { createConsignmentPr } from "@/services/vendor-consignment-actions";
 import { useGoBack } from "@/hooks/use-go-back";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface PrItem {
   part_id: number;
@@ -88,7 +89,7 @@ export default function CreateConsignmentPrPage() {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (!user) {
         router.push("/auth/login");
         return;

@@ -68,6 +68,7 @@ import { completedFilterStatuses } from "@/lib/document-status";
 import { MultiSelect } from "@/components/ui/multi-select";
 import { StatusBadge } from "@/components/status-badge";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const DELIVERY_SORT_COLUMNS: Record<string, string> = {
   dlv_kode: "dlv_kode",
@@ -213,7 +214,7 @@ export default function DeliveriesPage() {
   const fetchUserInfo = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: profile } = await supabase
         .from("profiles")

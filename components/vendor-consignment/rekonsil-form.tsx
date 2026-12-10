@@ -36,6 +36,7 @@ import {
   updateRekonsil,
 } from "@/services/vendor-consignment-actions";
 import { useGoBack } from "@/hooks/use-go-back";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 // Default periode rekonsil: 2 minggu terakhir s.d. hari ini.
 function twoWeeksAgo() {
@@ -81,7 +82,7 @@ export function RekonsilForm({ rekonsilId }: { rekonsilId?: number }) {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       const { data: profile } = user
         ? await supabase.from("profiles").select("nama, cabang_id").eq("id", user.id).single()
         : { data: null };

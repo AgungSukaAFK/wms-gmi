@@ -60,6 +60,7 @@ import {
   deleteConsignmentPr,
   getConsignmentPrList,
 } from "@/services/vendor-consignment-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const STATUS_TONE: Record<string, string> = {
   open: "bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-800",
@@ -184,7 +185,7 @@ export default function ConsignmentPrPage() {
 
   useEffect(() => {
     const supabase = createClient();
-    supabase.auth.getUser().then(async ({ data: { user } }) => {
+    getSessionUser(supabase).then(async ({ data: { user } }) => {
       if (!user) return;
       const { data: roleRows } = await supabase
         .from("user_roles")

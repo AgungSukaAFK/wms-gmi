@@ -67,6 +67,7 @@ import {
   updateUnit,
 } from "@/services/master-actions";
 import { useConfirmDialog } from "@/components/confirm-dialog";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type UnitRow = {
   id: number;
@@ -158,7 +159,7 @@ export default function UnitsPage() {
   const fetchRBAC = async () => {
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
 
     if (!user) {
       setCanWrite(false);

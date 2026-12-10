@@ -53,6 +53,7 @@ import {
   cancelSoReguler,
   syncSoRegulerStatus,
 } from "@/services/so-reguler-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 export default function SoRegulerDetailPage({
   params,
@@ -109,7 +110,7 @@ export default function SoRegulerDetailPage({
 
   useEffect(() => {
     fetchData();
-    supabase.auth.getUser().then(async ({ data: { user } }) => {
+    getSessionUser(supabase).then(async ({ data: { user } }) => {
       if (!user) return;
       const { data } = await supabase
         .from("user_roles")

@@ -44,6 +44,7 @@ import { cn, toYmdLocal } from "@/lib/utils";
 import { Checkbox } from "@/components/ui/checkbox";
 import { MRSignatureDialog } from "@/components/mr/mr-signature-dialog";
 import { useGoBack } from "@/hooks/use-go-back";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface DraftPrItem {
   mr_item_id: number;
@@ -101,7 +102,7 @@ export default function CreatePRPage() {
     setInitialLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (!user) {
       router.push("/auth/login");
       return;

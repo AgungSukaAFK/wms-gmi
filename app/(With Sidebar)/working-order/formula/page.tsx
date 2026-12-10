@@ -70,6 +70,7 @@ import {
 } from "@/services/wo-formula-actions";
 import { useConfirmDialog } from "@/components/confirm-dialog";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type DraftComponent = WoFormulaComponentInput & { _key: string };
 
@@ -145,7 +146,7 @@ export default function WoFormulaPage() {
     setLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (!user) {
       router.push("/auth/login");
       return;

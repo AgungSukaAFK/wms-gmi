@@ -60,6 +60,7 @@ import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import Link from "next/link";
 import { getScheduledMaterialRequests } from "@/services/scheduled-mr-actions";
 import { StatusBadge } from "@/components/status-badge";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 // Harus sama dengan kolom yang dicari di `filtered`.
 const SCHEDULED_SEARCH_FIELDS = ["Kode MR", "Requester"];
@@ -152,7 +153,7 @@ export default function ScheduledMRPage() {
     const init = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (user) {
         const { data: roleRows } = await supabase
           .from("user_roles")

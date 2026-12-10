@@ -45,6 +45,7 @@ import { useDebounce } from "use-debounce";
 import { toYmdLocal } from "@/lib/utils";
 import { getMrForWo, createWorkingOrder } from "@/services/working-order-actions";
 import { getWoFormulaByTargetPart } from "@/services/wo-formula-actions";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 interface DraftItem {
   mr_item_id: number;
@@ -110,7 +111,7 @@ function CreateWorkingOrderPageInner() {
     setLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (!user) {
       router.push("/auth/login");
       return;

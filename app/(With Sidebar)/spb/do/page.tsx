@@ -82,6 +82,7 @@ import {
 } from "@/services/spb-actions";
 import { cn, formatDate, ymdToLocalStartIso } from "@/lib/utils";
 import { createClient } from "@/lib/supabase/client";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 type PoOption = {
   id: number;
@@ -286,7 +287,7 @@ export default function SpbDoPage() {
     const loadUser = async () => {
       const {
         data: { user },
-      } = await supabase.auth.getUser();
+      } = await getSessionUser(supabase);
       if (user?.id) {
         const { data: roleRows } = await supabase
           .from("user_roles")

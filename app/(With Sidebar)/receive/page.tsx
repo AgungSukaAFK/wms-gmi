@@ -77,6 +77,7 @@ import Link from "next/link";
 import { ReceiveDetailSheet } from "@/components/receive/receive-detail-sheet";
 import { DatePickerString } from "@/components/date-picker-string";
 import { MultiSelect } from "@/components/ui/multi-select";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const RECEIVE_SORT_COLUMNS: Record<string, string> = {
   ri_kode: "ri_kode",
@@ -192,7 +193,7 @@ export default function ReceiveItemPage() {
       .then((res) => res);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       const { data: profile } = await supabase
         .from("profiles")

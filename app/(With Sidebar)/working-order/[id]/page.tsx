@@ -54,6 +54,7 @@ import {
 } from "@/services/working-order-actions";
 import { MRSignatureDialog } from "@/components/mr/mr-signature-dialog";
 import { useConfirmDialog } from "@/components/confirm-dialog";
+import { getSessionUser } from "@/lib/supabase/session-user";
 
 const STATUS_VARIANT: Record<string, "default" | "secondary" | "destructive" | "outline"> = {
   "Pending Approval": "secondary",
@@ -98,7 +99,7 @@ export default function WorkingOrderDetailPage({
     setLoading(true);
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await getSessionUser(supabase);
     if (user) {
       setCurrentUser(user);
       const { data: roleRows } = await supabase
