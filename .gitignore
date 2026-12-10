@@ -46,3 +46,14 @@ supabase/import/*.xlsx
 # temporary and backup folders
 /temp_ga_web/
 /.issue_bodies/
+
+# File data/referensi bisnis (Excel, CSV, PDF, foto) - simpan di luar git.
+# Tidak dibaca oleh kode aplikasi; hanya acuan saat pengembangan/import.
+/*.xls
+/*.xlsx
+/*.csv
+/Import 23 Oktober/
+/SPB/
+/Vendor Cons/
+supabase/import/*.xls
+supabase/import/*.pdf
