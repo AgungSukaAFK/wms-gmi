@@ -24,6 +24,76 @@ function fetchWithTimeout(input: RequestInfo | URL, init?: RequestInit) {
   return fetch(input, { ...init, signal });
 }
 
+// Cek akun aktif (query profiles ke VPS) cukup tiap ACTIVE_CHECK_TTL_SEC, bukan
+// tiap request. Hasilnya disimpan di cookie "<sub>.<expiryMs>.<hmac>" yang
+// ditandatangani HMAC dengan secret server-only, jadi tidak bisa dipalsukan
+// dari browser. Konsekuensi: user yang dinonaktifkan baru tertendang paling
+// lambat ACTIVE_CHECK_TTL_SEC kemudian.
+const ACTIVE_CHECK_COOKIE = "wms_active_ok";
+const ACTIVE_CHECK_TTL_SEC = 300;
+
+let activeCheckKey: Promise<CryptoKey | null> | undefined;
+
+function getActiveCheckKey(): Promise<CryptoKey | null> {
+  if (!activeCheckKey) {
+    const secret = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    activeCheckKey = secret
+      ? crypto.subtle.importKey(
+          "raw",
+          new TextEncoder().encode(`wms-active-check:${secret}`),
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["sign"],
+        )
+      : Promise.resolve(null);
+  }
+  return activeCheckKey;
+}
+
+async function signActiveCheck(payload: string): Promise<string | null> {
+  const key = await getActiveCheckKey();
+  if (!key) return null;
+  const sig = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(payload),
+  );
+  return Array.from(new Uint8Array(sig), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+async function hasFreshActiveCheck(
+  request: NextRequest,
+  sub: string,
+): Promise<boolean> {
+  const raw = request.cookies.get(ACTIVE_CHECK_COOKIE)?.value;
+  if (!raw) return false;
+  const [cookieSub, expiry, sig] = raw.split(".");
+  if (cookieSub !== sub || !expiry || !sig) return false;
+  if (!(Number(expiry) > Date.now())) return false;
+  const expected = await signActiveCheck(`${cookieSub}.${expiry}`);
+  if (!expected || expected.length !== sig.length) return false;
+  let diff = 0;
+  for (let i = 0; i < sig.length; i++) {
+    diff |= sig.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function setActiveCheckCookie(response: NextResponse, sub: string) {
+  const payload = `${sub}.${Date.now() + ACTIVE_CHECK_TTL_SEC * 1000}`;
+  const sig = await signActiveCheck(payload);
+  if (!sig) return;
+  response.cookies.set(ACTIVE_CHECK_COOKIE, `${payload}.${sig}`, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    path: "/",
+    maxAge: ACTIVE_CHECK_TTL_SEC,
+  });
+}
+
 export async function proxy(request: NextRequest) {
   // 1. Defensive normalization for malformed paths like "/dashboard,%20/dashboard".
   const url = request.nextUrl.clone();
@@ -130,10 +200,15 @@ export async function proxy(request: NextRequest) {
       });
       // Ensure the login_date cookie is cleared
       redirectResponse.cookies.delete("wms_login_date");
+      redirectResponse.cookies.delete(ACTIVE_CHECK_COOKIE);
       return redirectResponse;
     }
 
-    // 6. Verify account is still active
+    // 6. Verify account is still active (di-cache, lihat ACTIVE_CHECK_TTL_SEC)
+    if (await hasFreshActiveCheck(request, user.sub)) {
+      return supabaseResponse;
+    }
+
     const {
       data: profile,
       error: profileError,
@@ -159,7 +234,12 @@ export async function proxy(request: NextRequest) {
         redirectResponse.cookies.set(cookie);
       });
       redirectResponse.cookies.delete("wms_login_date");
+      redirectResponse.cookies.delete(ACTIVE_CHECK_COOKIE);
       return redirectResponse;
+    }
+
+    if (!profileCheckUnavailable) {
+      await setActiveCheckCookie(supabaseResponse, user.sub);
     }
   }
 
