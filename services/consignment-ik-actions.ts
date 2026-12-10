@@ -2,7 +2,7 @@
 
 import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
-import { changeStockQty, sumQtyByPart } from "@/lib/stock-mutation";
+import { applyStockChanges, sumQtyByPart } from "@/lib/stock-mutation";
 
 // ============================================================
 // ITEM KONSINYASI (IK) — dokumen pengiriman fisik barang Consignment dari
@@ -307,27 +307,15 @@ export async function createConsignmentIk(data: {
   }
 
   // Potong stok gudang asal — instan, tanpa approval (beda dari Delivery/
-  // Item Transfer yang butuh finalize). Atomik per part; gagal -> potongan
-  // yang sudah terjadi dikembalikan.
-  const deducted: { partId: number; qty: number }[] = [];
-  for (const [partId, qty] of neededByPart) {
-    const name = data.items.find((i) => i.part_id === partId)?.part_number;
-    const res = await changeStockQty(
-      supabase,
-      { partId, cabangId: data.dari_cabang_id },
-      -qty,
-      { label: name },
-    );
-    if (!res.ok) {
-      for (const d of deducted) {
-        await changeStockQty(supabase, { partId: d.partId, cabangId: data.dari_cabang_id }, d.qty, { allowNegative: true });
-      }
-      await removeIk();
-      return { error: res.error };
-    }
-    deducted.push({ partId, qty });
-  }
-  await supabase.from("stock_movements").insert(
+  // Item Transfer yang butuh finalize). Stok + kartu stok dalam satu
+  // transaksi; gagal -> tidak ada yang terpotong.
+  const stockRes = await applyStockChanges(
+    supabase,
+    Array.from(neededByPart).map(([partId, qty]) => ({
+      loc: { partId, cabangId: data.dari_cabang_id },
+      delta: -qty,
+      label: data.items.find((i) => i.part_id === partId)?.part_number,
+    })),
     data.items.map((item) => ({
       part_id: item.part_id,
       cabang_id: data.dari_cabang_id,
@@ -338,6 +326,10 @@ export async function createConsignmentIk(data: {
       notes: `IK ${ikKode}: ${item.part_number} ${item.part_name} dikirim ke site ${site.site_name} (consignment)`,
     })),
   );
+  if (!stockRes.ok) {
+    await removeIk();
+    return { error: stockRes.error };
+  }
 
   revalidatePath("/so-reguler/consignment/ik");
   revalidatePath("/so-reguler/consignment/planning");
@@ -504,24 +496,29 @@ export async function deleteConsignmentIk(ikId: number) {
   if (!deleted || deleted.length === 0) return { error: "IK sudah dihapus." };
 
   const partById = new Map((items || []).map((i: any) => [i.part_id, i]));
-  for (const row of net.values()) {
-    if (row.qty === 0) continue;
-    const part: any = partById.get(row.partId);
-    await changeStockQty(supabase, { partId: row.partId, cabangId: row.cabangId }, -row.qty, {
+  const reverse = Array.from(net.values()).filter((row) => row.qty !== 0);
+  await applyStockChanges(
+    supabase,
+    reverse.map((row) => ({
+      loc: { partId: row.partId, cabangId: row.cabangId },
+      delta: -row.qty,
       allowNegative: true,
-    });
-    await supabase.from("stock_movements").insert({
-      part_id: row.partId,
-      cabang_id: row.cabangId,
-      qty_change: -row.qty,
-      type: "IK",
-      reference_id: ik.ik_kode,
-      created_by: user.id,
-      notes: `Pembatalan IK ${ik.ik_kode}: ${part?.part_number ?? ""} ${part?.part_name ?? ""} ${
-        row.qty < 0 ? "dikembalikan ke gudang asal" : "dikeluarkan dari gudang tujuan"
-      }`,
-    });
-  }
+    })),
+    reverse.map((row) => {
+      const part: any = partById.get(row.partId);
+      return {
+        part_id: row.partId,
+        cabang_id: row.cabangId,
+        qty_change: -row.qty,
+        type: "IK",
+        reference_id: ik.ik_kode,
+        created_by: user.id,
+        notes: `Pembatalan IK ${ik.ik_kode}: ${part?.part_number ?? ""} ${part?.part_name ?? ""} ${
+          row.qty < 0 ? "dikembalikan ke gudang asal" : "dikeluarkan dari gudang tujuan"
+        }`,
+      };
+    }),
+  );
 
   revalidatePath("/so-reguler/consignment/ik");
   revalidatePath("/so-reguler/consignment/dashboard");

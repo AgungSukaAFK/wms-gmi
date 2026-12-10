@@ -5,7 +5,7 @@ import { evaluateMrFreeze, evaluateMrItemFreeze } from "./freeze-actions";
 import { revalidatePath } from "next/cache";
 import { toCompletedIfLegacy } from "@/lib/document-status";
 import type { KoliRow } from "@/lib/shipment";
-import { changeStockQty, sumQtyByPart } from "@/lib/stock-mutation";
+import { applyStockChanges, sumQtyByPart } from "@/lib/stock-mutation";
 import { recomputeMrItemsFulfillment } from "@/lib/mr-fulfillment";
 
 const DELIVERY_ACTIVE_STATUSES = [
@@ -520,30 +520,17 @@ async function _validateAndApplyDeliveryItems(
   }
 
   // 2. Subtract Stock from Source (goods are now in transit; destination gets
-  // stock on finalizeDelivery). Atomik per part; kalau ada yang gagal (stok
-  // keburu dipakai proses lain), yang sudah terpotong dikembalikan.
-  const deducted: { part_id: number; qty: number }[] = [];
-  for (const [partId, qty] of neededByPart) {
-    const sample = items.find((i) => i.part_id === partId)!;
-    const res = await changeStockQty(
-      supabase,
-      { partId, cabangId: dariCabangId },
-      -qty,
-      { label: sample.part_number },
-    );
-    if (!res.ok) {
-      for (const d of deducted) {
-        await changeStockQty(supabase, { partId: d.part_id, cabangId: dariCabangId }, d.qty, {
-          allowNegative: true,
-        });
-      }
-      await supabase.from("delivery_items").delete().eq("dlv_id", dlvId);
-      return { error: res.error };
-    }
-    deducted.push({ part_id: partId, qty });
-  }
-  for (const item of items) {
-    await supabase.from("stock_movements").insert({
+  // stock on finalizeDelivery). Stok + kartu stok dalam satu transaksi; kalau
+  // ada part yang kurang (stok keburu dipakai proses lain), tidak ada yang
+  // terpotong.
+  const stockRes = await applyStockChanges(
+    supabase,
+    Array.from(neededByPart).map(([partId, qty]) => ({
+      loc: { partId, cabangId: dariCabangId },
+      delta: -qty,
+      label: items.find((i) => i.part_id === partId)!.part_number,
+    })),
+    items.map((item) => ({
       part_id: item.part_id,
       cabang_id: dariCabangId,
       qty_change: -item.qty_on_delivery,
@@ -551,7 +538,11 @@ async function _validateAndApplyDeliveryItems(
       reference_id: dlvKode,
       created_by: userId,
       notes: `Delivery ${dlvKode}: ${item.part_number} ${item.part_name} keluar dari cabang ${dariCabangId} (dalam pengiriman)`,
-    });
+    })),
+  );
+  if (!stockRes.ok) {
+    await supabase.from("delivery_items").delete().eq("dlv_id", dlvId);
+    return { error: stockRes.error };
   }
 
   // 3. Catat Barang dalam Pengiriman (barang akan masuk ke cabang tujuan).
@@ -642,14 +633,15 @@ async function _returnDeliveryStockToSource(
   },
 ) {
   const { dariCabangId, dlvKode, items, userId, buildNote } = params;
-  for (const item of items) {
-    await changeStockQty(
-      supabase,
-      { partId: item.part_id, cabangId: dariCabangId },
-      item.qty_on_delivery,
-      { allowNegative: true, label: item.part_number },
-    );
-    await supabase.from("stock_movements").insert({
+  await applyStockChanges(
+    supabase,
+    items.map((item) => ({
+      loc: { partId: item.part_id, cabangId: dariCabangId },
+      delta: item.qty_on_delivery,
+      allowNegative: true,
+      label: item.part_number,
+    })),
+    items.map((item) => ({
       part_id: item.part_id,
       cabang_id: dariCabangId,
       qty_change: item.qty_on_delivery,
@@ -657,8 +649,8 @@ async function _returnDeliveryStockToSource(
       reference_id: dlvKode,
       created_by: userId,
       notes: buildNote(item),
-    });
-  }
+    })),
+  );
 }
 
 /**
@@ -1175,16 +1167,15 @@ export async function finalizeDelivery(
     return { success: true, alreadyFinalized: true };
   }
 
-  // Add stock to destination for each item
-  for (const item of dlvItems) {
-    await changeStockQty(
-      supabase,
-      { partId: item.part_id, cabangId: delivery.ke_cabang_id },
-      item.qty_on_delivery,
-      { label: item.part_number },
-    );
-
-    await supabase.from("stock_movements").insert({
+  // Add stock to destination for all items (satu transaksi + kartu stok).
+  await applyStockChanges(
+    supabase,
+    dlvItems.map((item) => ({
+      loc: { partId: item.part_id, cabangId: delivery.ke_cabang_id },
+      delta: item.qty_on_delivery,
+      label: item.part_number,
+    })),
+    dlvItems.map((item) => ({
       part_id: item.part_id,
       cabang_id: delivery.ke_cabang_id,
       qty_change: item.qty_on_delivery,
@@ -1192,14 +1183,18 @@ export async function finalizeDelivery(
       reference_id: delivery.dlv_kode,
       created_by: user.id,
       notes: `Delivery ${delivery.dlv_kode}: ${item.part_number} ${item.part_name} diterima di cabang ${delivery.ke_cabang_id}`,
-    });
+    })),
+  );
 
-    // Tandai item benar-benar diterima (sebelumnya 0 / pending saat dibuat).
-    await supabase
-      .from("delivery_items")
-      .update({ qty_delivered: item.qty_on_delivery, qty_pending: 0 })
-      .eq("id", item.id);
-  }
+  // Tandai item benar-benar diterima (sebelumnya 0 / pending saat dibuat).
+  await Promise.all(
+    dlvItems.map((item) =>
+      supabase
+        .from("delivery_items")
+        .update({ qty_delivered: item.qty_on_delivery, qty_pending: 0 })
+        .eq("id", item.id),
+    ),
+  );
 
   // Sync share stock statuses
   const mrItemIds = Array.from(
@@ -2172,21 +2167,25 @@ export async function bypassShareStockCompletion(mrItemId: number) {
   // Validasi SEMUA sumber dulu: kalau ada satu gudang sumber yang stoknya
   // kurang, bypass ditolak seluruhnya (tidak ada qty yang hilang diam-diam).
   const shortages: string[] = [];
-  for (const alloc of sourceEntries) {
-    const remainingQty = remainingBySource.get(alloc.source_cabang_id) || 0;
-    if (remainingQty <= 0) continue;
-    const { data: srcStock } = await supabase
-      .from("stock")
-      .select("qty, cabang(nama_cabang)")
-      .eq("part_id", mrItem.part_id)
-      .eq("cabang_id", alloc.source_cabang_id)
-      .maybeSingle();
+  const toMove = sourceEntries
+    .map((alloc) => ({ ...alloc, remainingQty: remainingBySource.get(alloc.source_cabang_id) || 0 }))
+    .filter((alloc) => alloc.remainingQty > 0);
+  const { data: srcStocks } = toMove.length
+    ? await supabase
+        .from("stock")
+        .select("cabang_id, qty, cabang(nama_cabang)")
+        .eq("part_id", mrItem.part_id)
+        .in("cabang_id", toMove.map((a) => a.source_cabang_id))
+    : { data: [] as any[] };
+  const srcStockByCabang = new Map((srcStocks || []).map((s: any) => [s.cabang_id, s]));
+  for (const { source_cabang_id, remainingQty } of toMove) {
+    const srcStock: any = srcStockByCabang.get(source_cabang_id);
     const avail = srcStock?.qty ?? 0;
     if (avail < remainingQty) {
       const nama =
         (Array.isArray((srcStock as any)?.cabang)
           ? (srcStock as any).cabang[0]?.nama_cabang
-          : (srcStock as any)?.cabang?.nama_cabang) || `cabang ${alloc.source_cabang_id}`;
+          : (srcStock as any)?.cabang?.nama_cabang) || `cabang ${source_cabang_id}`;
       shortages.push(`${nama}: stok ${avail}, perlu ${remainingQty}`);
     }
   }
@@ -2212,73 +2211,62 @@ export async function bypassShareStockCompletion(mrItemId: number) {
   }
 
   const startedAt = new Date().toISOString();
-  const applied: { source_cabang_id: number; qty: number }[] = [];
   const rollback = async (message: string) => {
-    for (const a of applied) {
-      await changeStockQty(supabase, { partId: mrItem.part_id, cabangId: a.source_cabang_id }, a.qty, { allowNegative: true });
-      await changeStockQty(supabase, { partId: mrItem.part_id, cabangId: destCabangId }, -a.qty, { allowNegative: true });
-    }
     await supabase.from("mr_sharestock_bypasses").delete().eq("mr_item_id", mrItemId).eq("reference_id", bypassRef).gte("created_at", startedAt);
     await syncShareStockStatuses([mrItemId]);
     return { error: message };
   };
 
-  // Move stock from each source to destination (hanya sisa yang belum
-  // terkirim lewat delivery normal / bypass sebelumnya)
-  for (const alloc of sourceEntries) {
-    const remainingQty = remainingBySource.get(alloc.source_cabang_id) || 0;
-    if (remainingQty <= 0) continue;
-
-    const out = await changeStockQty(
-      supabase,
-      { partId: mrItem.part_id, cabangId: alloc.source_cabang_id },
-      -remainingQty,
-      { label: mrItem.part_number },
-    );
-    if (!out.ok) return rollback(out.error);
-    const inn = await changeStockQty(
-      supabase,
-      { partId: mrItem.part_id, cabangId: destCabangId },
-      remainingQty,
-      { label: mrItem.part_number },
-    );
-    if (!inn.ok) {
-      await changeStockQty(supabase, { partId: mrItem.part_id, cabangId: alloc.source_cabang_id }, remainingQty, { allowNegative: true });
-      return rollback(inn.error);
-    }
-    applied.push({ source_cabang_id: alloc.source_cabang_id, qty: remainingQty });
-
-    // Jejak bypass: dihitung sebagai alokasi terkirim & pemenuhan MR.
-    const { error: recErr } = await supabase.from("mr_sharestock_bypasses").insert({
+  // Jejak bypass: dihitung sebagai alokasi terkirim & pemenuhan MR.
+  const { error: recErr } = await supabase.from("mr_sharestock_bypasses").insert(
+    toMove.map((alloc) => ({
       mr_item_id: mrItemId,
       source_cabang_id: alloc.source_cabang_id,
-      qty: remainingQty,
+      qty: alloc.remainingQty,
       reference_id: bypassRef,
       created_by: user.id,
-    });
-    if (recErr) return rollback(`Gagal mencatat bypass: ${recErr.message}`);
+    })),
+  );
+  if (recErr) return rollback(`Gagal mencatat bypass: ${recErr.message}`);
 
-    await supabase.from("stock_movements").insert([
+  // Pindahkan stok dari tiap sumber ke tujuan (hanya sisa yang belum terkirim
+  // lewat delivery normal / bypass sebelumnya) dalam satu transaksi.
+  const moved = await applyStockChanges(
+    supabase,
+    toMove.flatMap((alloc) => [
+      {
+        loc: { partId: mrItem.part_id, cabangId: alloc.source_cabang_id },
+        delta: -alloc.remainingQty,
+        label: mrItem.part_number,
+      },
+      {
+        loc: { partId: mrItem.part_id, cabangId: destCabangId },
+        delta: alloc.remainingQty,
+        label: mrItem.part_number,
+      },
+    ]),
+    toMove.flatMap((alloc) => [
       {
         part_id: mrItem.part_id,
         cabang_id: alloc.source_cabang_id,
-        qty_change: -remainingQty,
+        qty_change: -alloc.remainingQty,
         type: "SS",
         reference_id: bypassRef,
         created_by: user.id,
-        notes: `Bypass SS: ${mrItem.part_number} keluar dari cabang ${alloc.source_cabang_id} (sisa ${remainingQty} dari alokasi ${alloc.qty})`,
+        notes: `Bypass SS: ${mrItem.part_number} keluar dari cabang ${alloc.source_cabang_id} (sisa ${alloc.remainingQty} dari alokasi ${alloc.qty})`,
       },
       {
         part_id: mrItem.part_id,
         cabang_id: destCabangId,
-        qty_change: remainingQty,
+        qty_change: alloc.remainingQty,
         type: "SS",
         reference_id: bypassRef,
         created_by: user.id,
-        notes: `Bypass SS: ${mrItem.part_number} masuk ke cabang ${destCabangId} (sisa ${remainingQty} dari alokasi ${alloc.qty})`,
+        notes: `Bypass SS: ${mrItem.part_number} masuk ke cabang ${destCabangId} (sisa ${alloc.remainingQty} dari alokasi ${alloc.qty})`,
       },
-    ]);
-  }
+    ]),
+  );
+  if (!moved.ok) return rollback(moved.error);
 
   // Qty bypass = pemenuhan MR.
   await recomputeMrItemsFulfillment(supabase, [mrItemId]);

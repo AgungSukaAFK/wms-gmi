@@ -7,7 +7,7 @@
 // tidak boleh bisa dipanggil langsung dari browser sebagai server action.
 // Pemanggil (services/*-actions.ts) yang memegang validasi izin & claim.
 
-import { changeStockQty } from "@/lib/stock-mutation";
+import { applyStockChanges, changeStockQty } from "@/lib/stock-mutation";
 import { fetchPrItemConvertedQty, isPrItemRejected } from "@/lib/pr-po-coverage";
 
 export type ConsignmentKey = { vendorId: number; cabangId: number; partId: number };
@@ -43,7 +43,8 @@ export function changeConsignmentStock(
 /**
  * Terapkan sekumpulan perubahan stok konsinyasi sebagai satu unit: delta
  * dijumlah per vendor+gudang+part, pengurangan tidak boleh membuat stok
- * negatif. Gagal di tengah jalan -> perubahan yang sudah terjadi dikembalikan.
+ * negatif. Stok + kartu stok diposting dalam satu transaksi (RPC
+ * apply_stock_changes): gagal -> tidak ada yang berubah.
  * Sukses -> satu baris kartu stok per perubahan.
  */
 export async function applyConsignmentChanges(
@@ -59,33 +60,35 @@ export async function applyConsignmentChanges(
     else merged.set(keyOf(c), { ...c });
   }
 
-  const applied: ConsignmentChange[] = [];
-  for (const c of merged.values()) {
-    if (!c.delta) continue;
-    const res = await changeConsignmentStock(supabase, c, c.delta, { label: c.label });
-    if (!res.ok) {
-      for (const a of applied) {
-        await changeConsignmentStock(supabase, a, -a.delta, { allowNegative: true });
-      }
-      return { ok: false, error: res.error };
-    }
-    applied.push(c);
-  }
-
-  const rows = changes
-    .filter((c) => c.delta)
-    .map((c) => ({
-      vendor_id: c.vendorId,
-      cabang_id: c.cabangId,
-      part_id: c.partId,
-      qty_change: c.delta,
-      type: movement.type,
-      reference_id: movement.referenceId,
-      notes: c.notes ?? null,
-      created_by: movement.actorId,
-    }));
-  if (rows.length > 0) await supabase.from("vendor_consignment_movements").insert(rows);
-  return { ok: true };
+  const res = await applyStockChanges(
+    supabase,
+    Array.from(merged.values())
+      .filter((c) => c.delta)
+      .map((c) => ({
+        loc: {
+          table: "vendor_consignment_stock" as const,
+          vendorId: c.vendorId,
+          cabangId: c.cabangId,
+          partId: c.partId,
+        },
+        delta: c.delta,
+        label: c.label,
+      })),
+    changes
+      .filter((c) => c.delta)
+      .map((c) => ({
+        table: "vendor_consignment_movements" as const,
+        vendor_id: c.vendorId,
+        cabang_id: c.cabangId,
+        part_id: c.partId,
+        qty_change: c.delta,
+        type: movement.type,
+        reference_id: movement.referenceId,
+        notes: c.notes ?? null,
+        created_by: movement.actorId,
+      })),
+  );
+  return res.ok ? { ok: true } : { ok: false, error: res.error };
 }
 
 /**

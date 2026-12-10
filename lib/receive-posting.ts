@@ -1,6 +1,6 @@
 // Posting penerimaan barang (RI). Lihat applyReceiveCompletion di bawah.
 
-import { changeStockQty } from "@/lib/stock-mutation";
+import { applyStockChanges } from "@/lib/stock-mutation";
 import {
   recomputeMrItemsFulfillment,
   resolveReceiveItemsMrLineage,
@@ -8,100 +8,94 @@ import {
 import { syncPoReceiveAndCompletion } from "@/lib/procurement-status";
 
 /**
- * PRIVATE HELPER: Adjust Stock at an explicit cabang (gudang penerima RI,
- * BUKAN otomatis cabang MR lagi -- lihat catatan di applyReceiveCompletion).
+ * PRIVATE HELPER: tambah stok gudang penerima untuk semua item RI sekaligus
+ * (gudang eksplisit per item, BUKAN otomatis cabang MR -- lihat catatan di
+ * applyReceiveCompletion). Lookup nama gudang / barang / aktor dibatch, stok
+ * dimutasi dalam satu RPC, lalu kartu stok (berisi qty sebelum -> sesudah)
+ * diinsert sekaligus.
  */
-async function adjustItemStock(
+async function addReceiveStock(
   supabase: any,
-  cabangId: number,
-  partId: number,
-  partNumber: string | null,
-  quantity: number,
-  mode: "add" | "subtract",
-  type: "PR" | "SS" | "RI",
-  fromStatus: string,
-  toStatus: string,
+  items: { cabangId: number; partId: number; partNumber: string | null; qty: number }[],
   referenceKode: string,
 ) {
-  const branchId = cabangId;
-  const { data: cabangRow } = await supabase
-    .from("cabang")
-    .select("nama_cabang")
-    .eq("id", branchId)
-    .maybeSingle();
-  const mrLocationName = cabangRow?.nama_cabang || "Unknown Site";
+  if (items.length === 0) return { success: true };
 
-  // Resolve canonical part_id using part_number when available.
-  let canonicalPartId = partId;
-  if (partNumber) {
-    const { data: partByNumber } = await supabase
+  const cabangIds = Array.from(new Set(items.map((i) => i.cabangId)));
+  const partNumbers = Array.from(
+    new Set(items.map((i) => i.partNumber).filter((pn): pn is string => !!pn)),
+  );
+
+  const [cabangRes, byPnRes, userRes] = await Promise.all([
+    supabase.from("cabang").select("id, nama_cabang").in("id", cabangIds),
+    partNumbers.length
+      ? supabase.from("barang").select("id, part_number").in("part_number", partNumbers)
+      : Promise.resolve({ data: [] }),
+    supabase.auth.getUser(),
+  ]);
+  const cabangName = new Map<number, string>(
+    (cabangRes.data || []).map((c: any) => [c.id, c.nama_cabang]),
+  );
+
+  // Part kanonik lewat part_number -- hanya kalau PN-nya menunjuk tepat satu
+  // barang (sama seperti .maybeSingle() sebelumnya).
+  const idsByPn = new Map<string, number[]>();
+  for (const b of byPnRes.data || []) {
+    idsByPn.set(b.part_number, [...(idsByPn.get(b.part_number) || []), b.id]);
+  }
+  const canonical = items.map((i) => {
+    const ids = i.partNumber ? idsByPn.get(i.partNumber) : undefined;
+    return ids && ids.length === 1 ? ids[0] : i.partId;
+  });
+
+  const user = userRes.data?.user;
+  const [partRes, profileRes] = await Promise.all([
+    supabase
       .from("barang")
-      .select("id")
-      .eq("part_number", partNumber)
-      .maybeSingle();
+      .select("id, part_number, part_name, part_satuan")
+      .in("id", Array.from(new Set(canonical))),
+    user?.id
+      ? supabase.from("profiles").select("nama").eq("id", user.id).maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+  const partInfo = new Map<number, any>((partRes.data || []).map((b: any) => [b.id, b]));
+  const actorLabel = user?.id ? profileRes.data?.nama || user.email || user.id : "System";
 
-    if (partByNumber?.id) {
-      canonicalPartId = partByNumber.id;
-    }
-  }
-  const qtyChange = mode === "add" ? quantity : -quantity;
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  const { data: partInfo } = await supabase
-    .from("barang")
-    .select("part_number, part_name, part_satuan")
-    .eq("id", canonicalPartId)
-    .maybeSingle();
-
-  let actorLabel = "System";
-  if (user?.id) {
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("nama")
-      .eq("id", user.id)
-      .maybeSingle();
-    actorLabel = profile?.nama || user.email || user.id;
-  }
-
-  // B. Mutasi stok atomik (optimistic lock, aman dari request bersamaan).
-  const change = await changeStockQty(
+  const change = await applyStockChanges(
     supabase,
-    { partId: canonicalPartId, cabangId: branchId },
-    qtyChange,
-    { label: partInfo?.part_number || partNumber || String(canonicalPartId) },
+    items.map((item, idx) => ({
+      loc: { partId: canonical[idx], cabangId: item.cabangId },
+      delta: item.qty,
+      label: partInfo.get(canonical[idx])?.part_number || item.partNumber || String(canonical[idx]),
+    })),
   );
   if (!change.ok) {
     return { error: `Gagal update stok: ${change.error}` };
   }
-  const qtyBefore = change.before;
-  const qtyAfter = change.after;
 
-  // C. Log Movement
-  const movementNote = [
-    `${mode === "add" ? "STOK DITAMBAH" : "STOK DIKURANGI"} via ${type}`,
-    `Status: ${fromStatus} -> ${toStatus}`,
-    `Part: ${partInfo?.part_number || partNumber || "N/A"} - ${partInfo?.part_name || "Unknown Part"}`,
-    `Gudang Penerima: ${mrLocationName}`,
-    `Qty: ${qtyBefore} ${partInfo?.part_satuan || ""} -> ${qtyAfter} ${partInfo?.part_satuan || ""}`,
-    `Ref: ${referenceKode}`,
-    `By: ${actorLabel}`,
-  ].join(" | ");
-
-  const { error: movementError } = await supabase
-    .from("stock_movements")
-    .insert({
-      part_id: canonicalPartId,
-      cabang_id: branchId,
-      qty_change: qtyChange,
-      type: type,
+  const rows = items.map((item, idx) => {
+    const info = partInfo.get(canonical[idx]);
+    const { before, after } = change.results[idx];
+    const satuan = info?.part_satuan || "";
+    return {
+      part_id: canonical[idx],
+      cabang_id: item.cabangId,
+      qty_change: item.qty,
+      type: "RI",
       reference_id: referenceKode,
       created_by: user?.id,
-      notes: movementNote,
-    });
-
+      notes: [
+        "STOK DITAMBAH via RI",
+        "Status: pending -> received",
+        `Part: ${info?.part_number || item.partNumber || "N/A"} - ${info?.part_name || "Unknown Part"}`,
+        `Gudang Penerima: ${cabangName.get(item.cabangId) || "Unknown Site"}`,
+        `Qty: ${before} ${satuan} -> ${after} ${satuan}`,
+        `Ref: ${referenceKode}`,
+        `By: ${actorLabel}`,
+      ].join(" | "),
+    };
+  });
+  const { error: movementError } = await supabase.from("stock_movements").insert(rows);
   if (movementError) {
     return {
       error: `Stok terupdate, tapi gagal simpan riwayat: ${movementError.message}`,
@@ -190,27 +184,23 @@ export async function applyReceiveCompletion(supabase: any, receiveId: number) {
       }
     }
 
-    if (!item.cabang_penerima_id) {
-      // RI lama (pra-revisi) tanpa gudang penerima -- lewati posting stok di
-      // sini, sudah terlanjur diposting lewat alur lama saat pertama kali
-      // completed.
-      continue;
-    }
-
-    const stockRes = await adjustItemStock(
-      supabase,
-      item.cabang_penerima_id,
-      item.part_id,
-      item.part_number,
-      item.qty,
-      "add",
-      "RI",
-      "pending",
-      "received",
-      ri.ri_kode,
-    );
-    if ((stockRes as any)?.error) return { error: (stockRes as any).error };
   }
+
+  // RI lama (pra-revisi) tanpa gudang penerima dilewati -- stoknya sudah
+  // terlanjur diposting lewat alur lama saat pertama kali completed.
+  const stockRes = await addReceiveStock(
+    supabase,
+    receiveItems
+      .filter((item: any) => item.cabang_penerima_id)
+      .map((item: any) => ({
+        cabangId: item.cabang_penerima_id,
+        partId: item.part_id,
+        partNumber: item.part_number,
+        qty: item.qty,
+      })),
+    ri.ri_kode,
+  );
+  if ((stockRes as any)?.error) return { error: (stockRes as any).error };
 
   // po_receive_status + po_status (completed) + completion PR sumber.
   await syncPoReceiveAndCompletion(supabase, ri.po_id);
@@ -220,19 +210,30 @@ export async function applyReceiveCompletion(supabase: any, receiveId: number) {
     supabase,
     receiveItems.map((i: any) => i.id),
   );
+  // mr_item_id sengaja null di lineage (supaya IT tidak mengkredit lagi);
+  // ambil dari po_item -> pr_item, sekaligus untuk semua item.
+  const creditedPoItemIds = Array.from(
+    new Set(
+      receiveItems
+        .filter((item: any) => lineage.get(item.id)?.credited_on_receive && item.po_item_id)
+        .map((item: any) => item.po_item_id as number),
+    ),
+  );
   const creditedMrItemIds: number[] = [];
-  for (const item of receiveItems) {
-    const l = lineage.get(item.id);
-    if (l?.credited_on_receive) {
-      // mr_item_id sengaja null di lineage (supaya IT tidak mengkredit
-      // lagi); ambil dari po_item -> pr_item.
-      const { data: pi } = await supabase
-        .from("po_items")
-        .select("pr_items(mr_item_id)")
-        .eq("id", item.po_item_id)
-        .maybeSingle();
+  if (creditedPoItemIds.length > 0) {
+    const { data: pis } = await supabase
+      .from("po_items")
+      .select("id, pr_items(mr_item_id)")
+      .in("id", creditedPoItemIds);
+    const mrItemByPoItem = new Map<number, number>();
+    for (const pi of pis || []) {
       const pr = Array.isArray((pi as any)?.pr_items) ? (pi as any).pr_items[0] : (pi as any)?.pr_items;
-      if (pr?.mr_item_id) creditedMrItemIds.push(pr.mr_item_id);
+      if (pr?.mr_item_id) mrItemByPoItem.set(pi.id, pr.mr_item_id);
+    }
+    for (const item of receiveItems) {
+      if (!lineage.get(item.id)?.credited_on_receive) continue;
+      const mrItemId = mrItemByPoItem.get(item.po_item_id);
+      if (mrItemId) creditedMrItemIds.push(mrItemId);
     }
   }
   if (creditedMrItemIds.length > 0) {

@@ -102,6 +102,117 @@ export async function changeStockQty(
   };
 }
 
+export type StockChange = {
+  loc: StockLocation;
+  delta: number;
+  allowNegative?: boolean;
+  label?: string;
+};
+
+/** Satu baris kartu stok. `table` default stock_movements. */
+export type StockMovementRow = {
+  table?: "stock_movements" | "vendor_consignment_movements";
+  part_id: number;
+  cabang_id: number;
+  vendor_id?: number | null;
+  qty_change: number;
+  type: string;
+  reference_id?: string | null;
+  notes?: string | null;
+  created_by?: string | null;
+};
+
+export type ApplyStockResult =
+  | { ok: true; results: { before: number; after: number }[] }
+  | { ok: false; error: string };
+
+function toRpcChange(c: StockChange) {
+  const loc = c.loc;
+  return {
+    table: loc.table ?? "stock",
+    part_id: loc.partId,
+    cabang_id: "cabangId" in loc ? loc.cabangId : null,
+    customer_id: loc.table === "customer_stock" ? loc.customerId : null,
+    vendor_id: loc.table === "vendor_consignment_stock" ? loc.vendorId : null,
+    delta: c.delta,
+    allow_negative: !!c.allowNegative,
+    label: c.label ?? null,
+  };
+}
+
+// RPC belum ada di DB (migration belum dijalankan) -> pakai jalur lama.
+function isMissingRpc(error: any) {
+  return (
+    error?.code === "PGRST202" ||
+    error?.code === "42883" ||
+    (/apply_stock_changes/.test(error?.message || "") &&
+      /not find|does not exist/i.test(error?.message || ""))
+  );
+}
+
+/**
+ * Terapkan sekumpulan mutasi stok + kartu stoknya sebagai SATU unit lewat
+ * RPC apply_stock_changes: satu roundtrip, satu transaksi DB. Ada yang gagal
+ * (mis. stok tidak cukup) -> tidak ada satu pun perubahan yang tersimpan.
+ * `results[i]` = qty sebelum/sesudah untuk `changes[i]`.
+ */
+export async function applyStockChanges(
+  supabase: any,
+  changes: StockChange[],
+  movements: StockMovementRow[] = [],
+): Promise<ApplyStockResult> {
+  if (changes.length === 0 && movements.length === 0) return { ok: true, results: [] };
+
+  const { data, error } = await supabase.rpc("apply_stock_changes", {
+    p_changes: changes.map(toRpcChange),
+    p_movements: movements.map((m) => ({ ...m, table: m.table ?? "stock_movements" })),
+  });
+  if (!error) {
+    const rows = (data || []) as { before: number; after: number }[];
+    return {
+      ok: true,
+      results: rows.map((r) => ({ before: Number(r?.before) || 0, after: Number(r?.after) || 0 })),
+    };
+  }
+  if (!isMissingRpc(error)) return { ok: false, error: error.message || String(error) };
+  return applyStockChangesSequential(supabase, changes, movements);
+}
+
+/** Jalur lama (fallback selama migration RPC belum dijalankan). */
+async function applyStockChangesSequential(
+  supabase: any,
+  changes: StockChange[],
+  movements: StockMovementRow[],
+): Promise<ApplyStockResult> {
+  const results: { before: number; after: number }[] = [];
+  const applied: StockChange[] = [];
+  for (const c of changes) {
+    const res = await changeStockQty(supabase, c.loc, c.delta, {
+      allowNegative: c.allowNegative,
+      label: c.label,
+    });
+    if (!res.ok) {
+      for (const a of applied.reverse()) {
+        await changeStockQty(supabase, a.loc, -a.delta, { allowNegative: true });
+      }
+      return { ok: false, error: res.error };
+    }
+    applied.push(c);
+    results.push({ before: res.before, after: res.after });
+  }
+
+  const byTable = new Map<string, Omit<StockMovementRow, "table">[]>();
+  for (const { table = "stock_movements", ...row } of movements) {
+    if (!byTable.has(table)) byTable.set(table, []);
+    byTable.get(table)!.push(row);
+  }
+  for (const [table, rows] of byTable) {
+    const { error } = await supabase.from(table).insert(rows);
+    if (error) return { ok: false, error: `Stok terupdate, tapi gagal simpan riwayat: ${error.message}` };
+  }
+  return { ok: true, results };
+}
+
 /** Jumlahkan qty per part (baris dengan part sama digabung). */
 export function sumQtyByPart<T extends { part_id: number }>(
   rows: T[],

@@ -3,7 +3,12 @@
 // dari browser sebagai server action. Pemanggil (services/spb-actions.ts,
 // services/moderator-edit-actions.ts) yang memegang validasi izin & claim.
 
-import { changeStockQty } from "@/lib/stock-mutation";
+import {
+  applyStockChanges,
+  type StockChange,
+  type StockLocation,
+  type StockMovementRow,
+} from "@/lib/stock-mutation";
 import { findSpbRekonsil } from "@/lib/vendor-consignment";
 
 function rel(row: any, key: string) {
@@ -29,30 +34,19 @@ function ledgerKey(vendorId: number | null | undefined, partId: number) {
   return `${vendorId ?? 0}:${partId}`;
 }
 
-function ledgerMovesTable(ledger: SpbLedger) {
-  return ledger.vendorId ? "vendor_consignment_movements" : "stock_movements";
-}
-
-function ledgerMove(ledger: SpbLedger, row: Record<string, any>) {
-  return ledger.vendorId ? { ...row, vendor_id: ledger.vendorId } : row;
-}
-
-function ledgerChange(
-  supabase: any,
+function ledgerMove(
   ledger: SpbLedger,
-  partId: number,
-  cabangId: number,
-  delta: number,
-  opts?: { allowNegative?: boolean; label?: string },
-) {
+  row: Omit<StockMovementRow, "table" | "vendor_id">,
+): StockMovementRow {
   return ledger.vendorId
-    ? changeStockQty(
-        supabase,
-        { table: "vendor_consignment_stock", partId, cabangId, vendorId: ledger.vendorId },
-        delta,
-        opts,
-      )
-    : changeStockQty(supabase, { partId, cabangId }, delta, opts);
+    ? { ...row, table: "vendor_consignment_movements", vendor_id: ledger.vendorId }
+    : { ...row, table: "stock_movements" };
+}
+
+function ledgerLoc(ledger: SpbLedger, partId: number, cabangId: number): StockLocation {
+  return ledger.vendorId
+    ? { table: "vendor_consignment_stock", partId, cabangId, vendorId: ledger.vendorId }
+    : { partId, cabangId };
 }
 
 /**
@@ -214,30 +208,18 @@ export async function postSpbStockOut(supabase: any, spbId: number, actorId: str
   const posted = await fetchSpbMoves(supabase, spbHeader.spb_no, ["SPB_OUT"]);
   const postedKeys = new Set(posted.map((m) => m.key));
 
-  const applied: { ledger: SpbLedger; partId: number; qty: number }[] = [];
+  // Semua part dipotong + kartu stoknya dalam satu transaksi: stok satu part
+  // kurang -> tidak ada yang terpotong.
+  const changes: StockChange[] = [];
+  const moves: StockMovementRow[] = [];
   for (const [key, { ledger, partId, qty, pn }] of byKey) {
     if (postedKeys.has(key)) continue;
-    const res = await ledgerChange(supabase, ledger, partId, spbHeader.cabang_id, -qty, { label: pn });
-    if (!res.ok) {
-      for (const a of applied) {
-        await ledgerChange(supabase, a.ledger, a.partId, spbHeader.cabang_id, a.qty, {
-          allowNegative: true,
-        });
-        let del = supabase
-          .from(ledgerMovesTable(a.ledger))
-          .delete()
-          .eq("type", "SPB_OUT")
-          .eq("reference_id", spbHeader.spb_no)
-          .eq("part_id", a.partId);
-        if (a.ledger.vendorId) del = del.eq("vendor_id", a.ledger.vendorId);
-        await del;
-      }
-      return {
-        error: `Stok ${ledger.vendorId ? "konsinyasi " : ""}part ${pn} tidak mencukupi. ${res.error}`,
-      };
-    }
-    applied.push({ ledger, partId, qty });
-    await supabase.from(ledgerMovesTable(ledger)).insert(
+    changes.push({
+      loc: ledgerLoc(ledger, partId, spbHeader.cabang_id),
+      delta: -qty,
+      label: `${ledger.vendorId ? "konsinyasi " : ""}${pn}`,
+    });
+    moves.push(
       ledgerMove(ledger, {
         part_id: partId,
         cabang_id: spbHeader.cabang_id,
@@ -249,6 +231,8 @@ export async function postSpbStockOut(supabase: any, spbId: number, actorId: str
       }),
     );
   }
+  const res = await applyStockChanges(supabase, changes, moves);
+  if (!res.ok) return { error: res.error };
   return { success: true };
 }
 
@@ -300,14 +284,18 @@ export async function returnSpbOutstandingStock(
     byKey.set(key, cur);
   }
 
+  const changes: StockChange[] = [];
+  const newMoves: StockMovementRow[] = [];
   for (const [key, { ledger, partId, outstanding, returned, pn }] of byKey) {
     const qty = Math.min(outstanding, Math.max(0, (cut.get(key) || 0) - returned));
     if (qty <= 0) continue;
-    await ledgerChange(supabase, ledger, partId, params.cabangId, qty, {
+    changes.push({
+      loc: ledgerLoc(ledger, partId, params.cabangId),
+      delta: qty,
       allowNegative: true,
       label: pn,
     });
-    await supabase.from(ledgerMovesTable(ledger)).insert(
+    newMoves.push(
       ledgerMove(ledger, {
         part_id: partId,
         cabang_id: params.cabangId,
@@ -319,6 +307,8 @@ export async function returnSpbOutstandingStock(
       }),
     );
   }
+  const res = await applyStockChanges(supabase, changes, newMoves);
+  return res.ok ? { success: true as const } : { error: res.error };
 }
 
 /**
@@ -408,10 +398,12 @@ export async function postReturnSpb(supabase: any, returnId: number, actorId: st
   }
   const posted = await fetchSpbMoves(supabase, header.rtn_kode, ["SPB_RETURN"]);
   const postedKeys = new Set(posted.map((m) => m.key));
+  const changes: StockChange[] = [];
+  const moves: StockMovementRow[] = [];
   for (const [key, { ledger, partId, qty }] of byKey) {
     if (postedKeys.has(key)) continue;
-    await ledgerChange(supabase, ledger, partId, spbHeader.cabang_id, qty, { label: String(partId) });
-    await supabase.from(ledgerMovesTable(ledger)).insert(
+    changes.push({ loc: ledgerLoc(ledger, partId, spbHeader.cabang_id), delta: qty, label: String(partId) });
+    moves.push(
       ledgerMove(ledger, {
         part_id: partId,
         cabang_id: spbHeader.cabang_id,
@@ -423,6 +415,8 @@ export async function postReturnSpb(supabase: any, returnId: number, actorId: st
       }),
     );
   }
+  const posting = await applyStockChanges(supabase, changes, moves);
+  if (!posting.ok) return { error: posting.error };
 
   await recomputeSpbReturnedQty(supabase, header.spb_id);
   const { data: allDetails } = await supabase

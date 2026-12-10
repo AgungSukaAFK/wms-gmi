@@ -3,7 +3,7 @@
 import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { notifyApprovers, notifyDocumentOwner } from "@/services/notification-actions";
-import { changeStockQty } from "@/lib/stock-mutation";
+import { applyStockChanges } from "@/lib/stock-mutation";
 import { recomputeMrItemsFulfillment } from "@/lib/mr-fulfillment";
 
 // ============================================================
@@ -403,66 +403,62 @@ async function applyWoOnProcess(supabase: any, woId: number, userId?: string) {
     }
   }
 
-  // Potong komponen atomik per part; gagal -> kembalikan yang sudah dipotong.
-  const deducted: { partId: number; qty: number }[] = [];
-  for (const [partId, { total, sample }] of requiredByComponent) {
-    const needed = Math.ceil(total);
-    const res = await changeStockQty(
-      supabase,
-      { partId, cabangId: wo.gudang_cabang_id },
-      -needed,
-      { label: sample.component_part_number },
-    );
-    if (!res.ok) {
-      for (const d of deducted) {
-        await changeStockQty(supabase, { partId: d.partId, cabangId: wo.gudang_cabang_id }, d.qty, { allowNegative: true });
-      }
-      return { error: `Stok komponen tidak mencukupi (Gudang WO):\n${res.error}` };
-    }
-    deducted.push({ partId, qty: needed });
-  }
-  for (const [partId, { total, sample }] of requiredByComponent) {
-    await supabase.from("stock_movements").insert({
-      part_id: partId,
-      cabang_id: wo.gudang_cabang_id,
-      qty_change: -Math.ceil(total),
-      type: "WO_KOMPONEN",
-      reference_id: wo.wo_kode,
-      created_by: userId,
-      notes: `WO ${wo.wo_kode}: ${sample.component_part_number} keluar untuk produksi`,
-    });
+  // Potong komponen + tambah tiap PN target (plus kartu stoknya) dalam satu
+  // transaksi: komponen kurang -> tidak ada yang berubah.
+  const components = Array.from(requiredByComponent);
+  const stockRes = await applyStockChanges(
+    supabase,
+    [
+      ...components.map(([partId, { total, sample }]) => ({
+        loc: { partId, cabangId: wo.gudang_cabang_id },
+        delta: -Math.ceil(total),
+        label: sample.component_part_number,
+      })),
+      ...items.map((item: any) => ({
+        loc: { partId: item.part_id, cabangId: wo.gudang_cabang_id },
+        delta: item.qty,
+        label: item.part_number,
+      })),
+    ],
+    [
+      ...components.map(([partId, { total, sample }]) => ({
+        part_id: partId,
+        cabang_id: wo.gudang_cabang_id,
+        qty_change: -Math.ceil(total),
+        type: "WO_KOMPONEN",
+        reference_id: wo.wo_kode,
+        created_by: userId,
+        notes: `WO ${wo.wo_kode}: ${sample.component_part_number} keluar untuk produksi`,
+      })),
+      ...items.map((item: any) => ({
+        part_id: item.part_id,
+        cabang_id: wo.gudang_cabang_id,
+        qty_change: item.qty,
+        type: "WO_PRODUKSI",
+        reference_id: wo.wo_kode,
+        created_by: userId,
+        notes: `WO ${wo.wo_kode}: ${item.part_number} diproduksi (masuk stok)`,
+      })),
+    ],
+  );
+  if (!stockRes.ok) {
+    return { error: `Stok komponen tidak mencukupi (Gudang WO):\n${stockRes.error}` };
   }
 
-  // Apply: tambah tiap PN target.
-  for (const item of items) {
-    await changeStockQty(
-      supabase,
-      { partId: item.part_id, cabangId: wo.gudang_cabang_id },
-      item.qty,
-      { label: item.part_number },
-    );
-    await supabase.from("stock_movements").insert({
-      part_id: item.part_id,
-      cabang_id: wo.gudang_cabang_id,
-      qty_change: item.qty,
-      type: "WO_PRODUKSI",
-      reference_id: wo.wo_kode,
-      created_by: userId,
-      notes: `WO ${wo.wo_kode}: ${item.part_number} diproduksi (masuk stok)`,
-    });
-
-    await supabase
-      .from("working_order_items")
-      .update({ applied_qty: item.qty })
-      .eq("id", item.id);
-
-    for (const c of item.working_order_item_components || []) {
-      await supabase
-        .from("working_order_item_components")
-        .update({ applied_qty_required: c.qty_required })
-        .eq("id", c.id);
-    }
-  }
+  await Promise.all(
+    items.flatMap((item: any) => [
+      supabase
+        .from("working_order_items")
+        .update({ applied_qty: item.qty })
+        .eq("id", item.id),
+      ...(item.working_order_item_components || []).map((c: any) =>
+        supabase
+          .from("working_order_item_components")
+          .update({ applied_qty_required: c.qty_required })
+          .eq("id", c.id),
+      ),
+    ]),
+  );
 
   revalidatePath("/working-order");
   revalidatePath("/stock");
@@ -899,37 +895,38 @@ export async function editWorkingOrder(woId: number, itemUpdates: WoItemEditInpu
       return { error: "Penyesuaian stok tidak bisa diterapkan:\n" + violations.join("\n") };
     }
 
-    // Apply component deltas (sekali per komponen, teragregasi, atomik).
-    for (const [partId, { qtyChange, sample }] of componentDelta) {
-      const res = await changeStockQty(
-        supabase,
-        { partId, cabangId: wo.gudang_cabang_id },
-        qtyChange,
-        { label: sample.component_part_number },
-      );
-      if (!res.ok) return { error: res.error };
-      await supabase.from("stock_movements").insert({
-        part_id: partId,
-        cabang_id: wo.gudang_cabang_id,
-        qty_change: qtyChange,
-        type: "WO_KOMPONEN_EDIT",
-        reference_id: wo.wo_kode,
-        created_by: user.id,
-        notes: `Edit WO ${wo.wo_kode}: penyesuaian komponen ${sample.component_part_number}`,
-      });
-    }
-
-    // Apply target PN deltas.
-    for (const c of changes) {
-      const itemDelta = c.newQty - c.oldQty;
-      if (itemDelta !== 0) {
-        await changeStockQty(
-          supabase,
-          { partId: c.woItem.part_id, cabangId: wo.gudang_cabang_id },
-          itemDelta,
-          { allowNegative: true, label: c.woItem.part_number },
-        );
-        await supabase.from("stock_movements").insert({
+    // Delta komponen (teragregasi per komponen) + delta PN target, beserta
+    // kartu stoknya, dalam satu transaksi.
+    const compDeltas = Array.from(componentDelta);
+    const targetDeltas = changes
+      .map((c) => ({ c, itemDelta: c.newQty - c.oldQty }))
+      .filter(({ itemDelta }) => itemDelta !== 0);
+    const stockRes = await applyStockChanges(
+      supabase,
+      [
+        ...compDeltas.map(([partId, { qtyChange, sample }]) => ({
+          loc: { partId, cabangId: wo.gudang_cabang_id },
+          delta: qtyChange,
+          label: sample.component_part_number,
+        })),
+        ...targetDeltas.map(({ c, itemDelta }) => ({
+          loc: { partId: c.woItem.part_id, cabangId: wo.gudang_cabang_id },
+          delta: itemDelta,
+          allowNegative: true,
+          label: c.woItem.part_number,
+        })),
+      ],
+      [
+        ...compDeltas.map(([partId, { qtyChange, sample }]) => ({
+          part_id: partId,
+          cabang_id: wo.gudang_cabang_id,
+          qty_change: qtyChange,
+          type: "WO_KOMPONEN_EDIT",
+          reference_id: wo.wo_kode,
+          created_by: user.id,
+          notes: `Edit WO ${wo.wo_kode}: penyesuaian komponen ${sample.component_part_number}`,
+        })),
+        ...targetDeltas.map(({ c, itemDelta }) => ({
           part_id: c.woItem.part_id,
           cabang_id: wo.gudang_cabang_id,
           qty_change: itemDelta,
@@ -937,9 +934,10 @@ export async function editWorkingOrder(woId: number, itemUpdates: WoItemEditInpu
           reference_id: wo.wo_kode,
           created_by: user.id,
           notes: `Edit WO ${wo.wo_kode}: penyesuaian produksi ${c.woItem.part_number}`,
-        });
-      }
-    }
+        })),
+      ],
+    );
+    if (!stockRes.ok) return { error: stockRes.error };
 
     // Sinkronkan applied_qty / applied_qty_required ke nilai baru.
     for (const c of changes) {

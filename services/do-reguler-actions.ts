@@ -3,7 +3,7 @@
 import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { SHIPMENT_LABEL, type KoliRow } from "@/lib/shipment";
-import { changeStockQty, sumQtyByPart } from "@/lib/stock-mutation";
+import { applyStockChanges, sumQtyByPart } from "@/lib/stock-mutation";
 import {
   computeSoItemRemaining,
   poPoolAvailableAt,
@@ -282,28 +282,16 @@ export async function createDoReguler(data: {
     }
   }
 
-  // Keluarkan stok dari gudang pengirim (langsung), atomik per part. Gagal ->
-  // potongan yang sudah terjadi dikembalikan & DO dibatalkan.
-  const deducted: { partId: number; qty: number }[] = [];
-  for (const [partId, qty] of neededByPart) {
-    const name = data.items.find((i) => i.part_id === partId)?.part_number;
-    const res = await changeStockQty(
-      supabase,
-      { partId, cabangId: data.dari_cabang_id },
-      -qty,
-      { label: name },
-    );
-    if (!res.ok) {
-      for (const d of deducted) {
-        await changeStockQty(supabase, { partId: d.partId, cabangId: data.dari_cabang_id }, d.qty, { allowNegative: true });
-      }
-      await removeDo();
-      return { error: res.error };
-    }
-    deducted.push({ partId, qty });
-  }
-  for (const item of data.items) {
-    await supabase.from("stock_movements").insert({
+  // Keluarkan stok dari gudang pengirim (langsung) + kartu stok dalam satu
+  // transaksi. Gagal (stok kurang) -> tidak ada yang terpotong & DO dibatalkan.
+  const stockRes = await applyStockChanges(
+    supabase,
+    Array.from(neededByPart).map(([partId, qty]) => ({
+      loc: { partId, cabangId: data.dari_cabang_id },
+      delta: -qty,
+      label: data.items.find((i) => i.part_id === partId)?.part_number,
+    })),
+    data.items.map((item) => ({
       part_id: item.part_id,
       cabang_id: data.dari_cabang_id,
       qty_change: -item.qty,
@@ -311,7 +299,11 @@ export async function createDoReguler(data: {
       reference_id: doKode,
       created_by: user.id,
       notes: `DO Reguler ${doKode}: ${item.part_number} ${item.part_name} keluar dari cabang ${data.dari_cabang_id} (kirim ke customer)`,
-    });
+    })),
+  );
+  if (!stockRes.ok) {
+    await removeDo();
+    return { error: stockRes.error };
   }
 
   await supabase
@@ -570,14 +562,14 @@ export async function cancelDoReguler(doId: number, reason: string) {
       .select("part_id, part_number, part_name, qty")
       .eq("do_id", doId);
 
-    for (const item of items || []) {
-      await changeStockQty(
-        supabase,
-        { partId: item.part_id, cabangId: doRow.dari_cabang_id },
-        item.qty,
-        { allowNegative: true },
-      );
-      await supabase.from("stock_movements").insert({
+    await applyStockChanges(
+      supabase,
+      (items || []).map((item: any) => ({
+        loc: { partId: item.part_id, cabangId: doRow.dari_cabang_id },
+        delta: item.qty,
+        allowNegative: true,
+      })),
+      (items || []).map((item: any) => ({
         part_id: item.part_id,
         cabang_id: doRow.dari_cabang_id,
         qty_change: item.qty,
@@ -585,8 +577,8 @@ export async function cancelDoReguler(doId: number, reason: string) {
         reference_id: doRow.do_kode,
         created_by: user.id,
         notes: `Pembatalan DO Reguler ${doRow.do_kode}: ${item.part_number} ${item.part_name} dikembalikan ke cabang ${doRow.dari_cabang_id}`,
-      });
-    }
+      })),
+    );
   }
 
   await refreshSoStatus(supabase, doRow.so_id);
@@ -632,14 +624,15 @@ export async function deleteDoReguler(doId: number) {
       .select("part_id, part_number, part_name, qty")
       .eq("do_id", doId);
 
-    for (const item of claimed && claimed.length > 0 ? items || [] : []) {
-      await changeStockQty(
-        supabase,
-        { partId: item.part_id, cabangId: doRow.dari_cabang_id },
-        item.qty,
-        { allowNegative: true },
-      );
-      await supabase.from("stock_movements").insert({
+    const toReturn: any[] = claimed && claimed.length > 0 ? items || [] : [];
+    await applyStockChanges(
+      supabase,
+      toReturn.map((item) => ({
+        loc: { partId: item.part_id, cabangId: doRow.dari_cabang_id },
+        delta: item.qty,
+        allowNegative: true,
+      })),
+      toReturn.map((item) => ({
         part_id: item.part_id,
         cabang_id: doRow.dari_cabang_id,
         qty_change: item.qty,
@@ -647,8 +640,8 @@ export async function deleteDoReguler(doId: number) {
         reference_id: doRow.do_kode,
         created_by: user.id,
         notes: `Hapus DO Reguler ${doRow.do_kode}: ${item.part_number} ${item.part_name} dikembalikan ke cabang ${doRow.dari_cabang_id}`,
-      });
-    }
+      })),
+    );
   }
 
   const { error } = await supabase.from("do_reguler").delete().eq("id", doId);

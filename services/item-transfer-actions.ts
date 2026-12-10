@@ -13,7 +13,7 @@ import {
   recomputeMrItemsFulfillment,
   resolveReceiveItemsMrLineage,
 } from "@/lib/mr-fulfillment";
-import { changeStockQty, sumQtyByPart } from "@/lib/stock-mutation";
+import { applyStockChanges, sumQtyByPart } from "@/lib/stock-mutation";
 import {
   applyConsignmentChanges,
   fetchConsignmentStockMap,
@@ -66,31 +66,17 @@ async function releaseStockFromSource(
     return { success: true };
   }
 
-  // Total per part (PN sama di beberapa baris dijumlah), dipotong atomik.
-  // Kalau ada yang gagal, potongan yang sudah terjadi dikembalikan.
+  // Total per part (PN sama di beberapa baris dijumlah), dipotong dalam satu
+  // transaksi bersama kartu stoknya: satu part kurang -> tidak ada yang terpotong.
   const neededByPart = sumQtyByPart(items, (i) => i.qty);
-  const deducted: { partId: number; qty: number }[] = [];
-  for (const [partId, qty] of neededByPart) {
-    const sample = items.find((i) => i.part_id === partId)!;
-    const res = await changeStockQty(
-      supabase,
-      { partId, cabangId: it.dari_cabang_id },
-      -qty,
-      { label: sample.part_number },
-    );
-    if (!res.ok) {
-      for (const d of deducted) {
-        await changeStockQty(supabase, { partId: d.partId, cabangId: it.dari_cabang_id }, d.qty, {
-          allowNegative: true,
-        });
-      }
-      return { error: "Stok gudang asal tidak mencukupi:\n" + res.error };
-    }
-    deducted.push({ partId, qty });
-  }
-
-  for (const item of items) {
-    await supabase.from("stock_movements").insert({
+  const res = await applyStockChanges(
+    supabase,
+    Array.from(neededByPart).map(([partId, qty]) => ({
+      loc: { partId, cabangId: it.dari_cabang_id },
+      delta: -qty,
+      label: items.find((i) => i.part_id === partId)!.part_number,
+    })),
+    items.map((item) => ({
       part_id: item.part_id,
       cabang_id: it.dari_cabang_id,
       qty_change: -item.qty,
@@ -98,8 +84,9 @@ async function releaseStockFromSource(
       reference_id: it.it_kode,
       created_by: userId,
       notes: `Item Transfer ${it.it_kode}: ${item.part_number} ${item.part_name} keluar dari cabang ${it.dari_cabang_id} (dalam pengiriman)`,
-    });
-  }
+    })),
+  );
+  if (!res.ok) return { error: "Stok gudang asal tidak mencukupi:\n" + res.error };
   return { success: true };
 }
 
@@ -775,22 +762,24 @@ export async function finalizeItemTransfer(itId: number, signatureId: string) {
       { type: "IT_IN", referenceId: it.it_kode, actorId: user.id },
     );
   }
-  for (const item of it.it_is_consignment ? [] : items) {
-    await changeStockQty(
+  if (!it.it_is_consignment) {
+    await applyStockChanges(
       supabase,
-      { partId: item.part_id, cabangId: it.ke_cabang_id },
-      item.qty,
-      { label: item.part_number },
+      items.map((item: any) => ({
+        loc: { partId: item.part_id, cabangId: it.ke_cabang_id },
+        delta: item.qty,
+        label: item.part_number,
+      })),
+      items.map((item: any) => ({
+        part_id: item.part_id,
+        cabang_id: it.ke_cabang_id,
+        qty_change: item.qty,
+        type: "IT",
+        reference_id: it.it_kode,
+        created_by: user.id,
+        notes: `Item Transfer ${it.it_kode}: ${item.part_number} ${item.part_name} diterima di cabang ${it.ke_cabang_id}`,
+      })),
     );
-    await supabase.from("stock_movements").insert({
-      part_id: item.part_id,
-      cabang_id: it.ke_cabang_id,
-      qty_change: item.qty,
-      type: "IT",
-      reference_id: it.it_kode,
-      created_by: user.id,
-      notes: `Item Transfer ${it.it_kode}: ${item.part_number} ${item.part_name} diterima di cabang ${it.ke_cabang_id}`,
-    });
   }
 
   // Distribusi qty ke MR: item IT yang bawa referensi mr_item_id berarti
@@ -1406,26 +1395,13 @@ async function applyReleasedQtyCorrection(
     return { success: true };
   }
 
-  const ordered = [...changes].sort((a, b) => b[1] - a[1]);
-  const applied: [number, number][] = [];
-  for (const [partId, d] of ordered) {
-    const res = await changeStockQty(
-      supabase,
-      { partId, cabangId: it.dari_cabang_id },
-      -d,
-      { label: plan.partLabel.get(partId) },
-    );
-    if (!res.ok) {
-      for (const [p, ad] of applied) {
-        await changeStockQty(supabase, { partId: p, cabangId: it.dari_cabang_id }, ad, {
-          allowNegative: true,
-        });
-      }
-      return { error: "Stok gudang asal tidak mencukupi:\n" + res.error };
-    }
-    applied.push([partId, d]);
-  }
-  await supabase.from("stock_movements").insert(
+  const res = await applyStockChanges(
+    supabase,
+    changes.map(([partId, d]) => ({
+      loc: { partId, cabangId: it.dari_cabang_id },
+      delta: -d,
+      label: plan.partLabel.get(partId),
+    })),
     changes.map(([partId, d]) => ({
       part_id: partId,
       cabang_id: it.dari_cabang_id,
@@ -1436,6 +1412,7 @@ async function applyReleasedQtyCorrection(
       notes: noteOf(partId, d),
     })),
   );
+  if (!res.ok) return { error: "Stok gudang asal tidak mencukupi:\n" + res.error };
   return { success: true };
 }
 

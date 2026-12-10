@@ -1,6 +1,6 @@
 // Helper bersama importer dokumen transaksi (SO, DO, IK, SPB, MR, PR, PO, ...).
 
-import { changeStockQty } from "@/lib/stock-mutation";
+import { applyStockChanges } from "@/lib/stock-mutation";
 import type { ImportRow, ImportRowResult } from "../types";
 import { type BarangMatch, codeVariants, fail, fetchIn, keyOf, ok, str } from "./common";
 import { formatRowList } from "../explain";
@@ -160,12 +160,14 @@ export async function cutStock(
     userId: string;
   },
 ) {
-  for (const [partId, qty] of sumByPart(params.items)) {
-    const label = params.items.find((i) => i.part_id === partId)?.part_number;
-    const res = await changeStockQty(supabase, { partId, cabangId: params.cabangId }, -qty, { allowNegative: true, label });
-    if (!res.ok) return res.error || `Gagal memotong stok ${label}`;
-  }
-  const { error } = await supabase.from("stock_movements").insert(
+  const res = await applyStockChanges(
+    supabase,
+    Array.from(sumByPart(params.items)).map(([partId, qty]) => ({
+      loc: { partId, cabangId: params.cabangId },
+      delta: -qty,
+      allowNegative: true,
+      label: params.items.find((i) => i.part_id === partId)?.part_number,
+    })),
     params.items.map((i) => ({
       part_id: i.part_id,
       cabang_id: params.cabangId,
@@ -176,5 +178,5 @@ export async function cutStock(
       notes: params.note(i),
     })),
   );
-  return error ? `Stok terpotong, riwayat gagal disimpan: ${error.message}` : null;
+  return res.ok ? null : res.error || "Gagal memotong stok";
 }
