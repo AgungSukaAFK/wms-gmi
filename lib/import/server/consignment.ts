@@ -3,7 +3,7 @@ import type { ImportRowResult } from "../types";
 import { createConsignmentSo } from "@/services/consignment-so-actions";
 import { createConsignmentIk } from "@/services/consignment-ik-actions";
 import { type ImportHandler, codeVariants, fetchAll, fetchIn, firstValue, groupRows, keyOf, loadCabang, looseKey, matchBarang, savedErr, str } from "./common";
-import { StockCache, cutStock, docResults, existingCodes, loadCustomers, resolveDocItems, sumByPart } from "./docs";
+import { type DocInsert, StockCache, cutStockBatch, docResults, existingCodes, insertDocsBatch, loadCustomers, resolveDocItems, sumByPart } from "./docs";
 
 async function loadSites(supabase: any, customerIds: number[]) {
   const rows = await fetchIn<any>(customerIds, (ids) => supabase.from("customer_sites").select("id, customer_id, site_name, is_active").in("customer_id", ids).order("id"));
@@ -211,6 +211,7 @@ export const consignmentIkHandler: ImportHandler = {
     const markErr = (p: Plan, msg: string) => {
       for (const x of docResults(p.list, p.ref, "error", msg)) byRow.set(x.row, x);
     };
+    const riwayatDocs: DocInsert<Plan>[] = [];
     for (const p of plans) {
       const remarks = [p.head.remarks, marker(p.ref)].filter(Boolean).join(" ");
       if (!riwayat) {
@@ -235,9 +236,10 @@ export const consignmentIkHandler: ImportHandler = {
         if (res?.error) markErr(p, savedErr(res.error));
         continue;
       }
-      const { data: ik, error } = await supabase
-        .from("consignment_ik")
-        .insert({
+      riwayatDocs.push({
+        plan: p,
+        code: p.ref,
+        header: {
           ik_kode: p.ref,
           ik_tanggal: p.head.ik_tanggal,
           so_id: p.so.id,
@@ -249,16 +251,8 @@ export const consignmentIkHandler: ImportHandler = {
           remarks,
           created_by: ctx.userId,
           ik_is_import: true,
-        })
-        .select("id")
-        .single();
-      if (error || !ik) {
-        markErr(p, error?.message || "Gagal membuat IK");
-        continue;
-      }
-      const { error: itemErr } = await supabase.from("consignment_ik_items").insert(
-        p.items.map((i) => ({
-          ik_id: ik.id,
+        },
+        items: p.items.map((i) => ({
           so_item_id: i.so_item_id,
           part_id: i.part_id,
           part_number: i.part_number,
@@ -267,23 +261,33 @@ export const consignmentIkHandler: ImportHandler = {
           satuan: i.satuan,
           qty: i.qty,
         })),
-      );
-      if (itemErr) {
-        await supabase.from("consignment_ik").delete().eq("id", ik.id);
-        markErr(p, itemErr.message);
-        continue;
-      }
-      if (potong) {
-        const err = await cutStock(supabase, {
+      });
+    }
+
+    // Riwayat: semua IK batch ini diinsert sekaligus, stok dipotong sekaligus.
+    const saved = await insertDocsBatch(
+      supabase,
+      { headerTable: "consignment_ik", codeColumn: "ik_kode", itemTable: "consignment_ik_items", fk: "ik_id" },
+      riwayatDocs,
+    );
+    for (const s of saved) if (s.error) markErr(s.plan, s.error);
+    if (potong) {
+      const ok = saved.filter((s) => !s.error).map((s) => s.plan);
+      const errs = await cutStockBatch(
+        supabase,
+        ok.map((p) => ({
           cabangId: p.cabangId,
           items: p.items,
           type: "IK",
           reference: p.ref,
           userId: ctx.userId,
           note: (i) => `IK ${p.ref} (import riwayat): ${i.part_number} ${i.part_name} dikirim ke site ${p.site.site_name} (consignment)`,
-        });
+        })),
+      );
+      ok.forEach((p, i) => {
+        const err = errs[i];
         if (err) for (const rw of p.list) byRow.set(rw.row, { ...byRow.get(rw.row)!, warnings: [...(byRow.get(rw.row)?.warnings || []), err] });
-      }
+      });
     }
     revalidatePath("/so-reguler/consignment/ik");
     revalidatePath("/so-reguler/consignment/dashboard");

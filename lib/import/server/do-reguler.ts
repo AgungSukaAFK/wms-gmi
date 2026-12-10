@@ -4,7 +4,7 @@ import { createDoReguler } from "@/services/do-reguler-actions";
 import { computeSoItemRemaining, fetchSoItemFulfillment, poPoolAvailableAt, refreshSoStatus } from "@/lib/so-reguler";
 import { defaultEstimasiHari } from "@/lib/shipment";
 import { type ImportHandler, codeVariants, fetchIn, firstValue, groupRows, keyOf, loadCabang, looseKey, matchBarang, num, savedErr, str } from "./common";
-import { StockCache, cutStock, docResults, existingCodes, loadCustomers, resolveDocItems, sumByPart } from "./docs";
+import { type DocInsert, StockCache, cutStockBatch, docResults, existingCodes, insertDocsBatch, loadCustomers, resolveDocItems, sumByPart } from "./docs";
 
 const SHIPMENT: Record<string, string> = {
   "Handcarry Internal": "handcarry_internal",
@@ -154,6 +154,8 @@ export const doRegulerHandler: ImportHandler = {
     const markErr = (p: Plan, msg: string) => {
       for (const x of docResults(p.list, p.code, "error", msg)) byRow.set(x.row, x);
     };
+    const riwayatDocs: DocInsert<Plan>[] = [];
+    const itemsOf = new Map<Plan, { part_id: number; part_number: string; part_name: string; satuan: string; qty: number; so_item_id: number | null }[]>();
     for (const p of plans) {
       const items = p.items.map((i) => ({ part_id: i.part_id, part_number: i.part_number, part_name: i.part_name, satuan: i.satuan, qty: i.qty, so_item_id: i.so_item_id }));
       if (!riwayat) {
@@ -162,24 +164,17 @@ export const doRegulerHandler: ImportHandler = {
         continue;
       }
       // Riwayat: DO langsung completed / delivered (pola import DO ERP).
-      const { data: doRow, error } = await supabase
-        .from("do_reguler")
-        .insert({
-          ...p.payload,
-          uid_requester: ctx.userId,
-          created_by: ctx.userId,
-          status: "completed",
-          tracking_status: "delivered",
-          stock_released: potong,
-          koli_detail: [],
-          remarks: [p.payload.remarks, "Import riwayat Excel"].filter(Boolean).join(" | "),
-        })
-        .select("id")
-        .single();
-      if (error || !doRow) {
-        markErr(p, error?.message || "Gagal membuat DO");
-        continue;
-      }
+      itemsOf.set(p, items);
+      const header = {
+        ...p.payload,
+        uid_requester: ctx.userId,
+        created_by: ctx.userId,
+        status: "completed",
+        tracking_status: "delivered",
+        stock_released: potong,
+        koli_detail: [],
+        remarks: [p.payload.remarks, "Import riwayat Excel"].filter(Boolean).join(" | "),
+      };
       // qty_from_po sama dengan createDoReguler: pakai pool barang PO di gudang ini.
       const fromPoLeft = new Map<number, number>();
       for (const i of items) {
@@ -189,32 +184,46 @@ export const doRegulerHandler: ImportHandler = {
         const { poPoolAvailable } = computeSoItemRemaining(Number(si?.qty || 0), f);
         fromPoLeft.set(i.so_item_id, poPoolAvailableAt(f, p.cabangId, poPoolAvailable));
       }
-      const { error: itemErr } = await supabase.from("do_reguler_items").insert(
-        items.map((i) => {
+      riwayatDocs.push({
+        plan: p,
+        code: p.code,
+        header,
+        items: items.map((i) => {
           const left = i.so_item_id ? fromPoLeft.get(i.so_item_id) || 0 : 0;
           const used = Math.min(left, i.qty);
           if (i.so_item_id) fromPoLeft.set(i.so_item_id, left - used);
-          return { do_id: doRow.id, part_id: i.part_id, part_number: i.part_number, part_name: i.part_name, satuan: i.satuan, qty: i.qty, so_item_id: i.so_item_id, qty_from_po: used };
+          return { part_id: i.part_id, part_number: i.part_number, part_name: i.part_name, satuan: i.satuan, qty: i.qty, so_item_id: i.so_item_id, qty_from_po: used };
         }),
-      );
-      if (itemErr) {
-        await supabase.from("do_reguler").delete().eq("id", doRow.id);
-        markErr(p, itemErr.message);
-        continue;
-      }
-      if (potong) {
-        const err = await cutStock(supabase, {
+      });
+    }
+
+    // Riwayat: semua DO batch ini diinsert sekaligus, stok dipotong sekaligus.
+    const saved = await insertDocsBatch(
+      supabase,
+      { headerTable: "do_reguler", codeColumn: "do_kode", itemTable: "do_reguler_items", fk: "do_id" },
+      riwayatDocs,
+    );
+    for (const s of saved) if (s.error) markErr(s.plan, s.error);
+    const ok = saved.filter((s) => !s.error).map((s) => s.plan);
+    if (potong) {
+      const errs = await cutStockBatch(
+        supabase,
+        ok.map((p) => ({
           cabangId: p.cabangId,
-          items,
+          items: itemsOf.get(p)!,
           type: "DO_REG",
           reference: p.code,
           userId: ctx.userId,
           note: (i) => `DO Reguler ${p.code} (import riwayat): ${i.part_number} ${i.part_name} keluar (kirim ke customer)`,
-        });
+        })),
+      );
+      ok.forEach((p, i) => {
+        const err = errs[i];
         if (err) for (const rw of p.list) byRow.set(rw.row, { ...byRow.get(rw.row)!, warnings: [...(byRow.get(rw.row)?.warnings || []), err] });
-      }
-      await refreshSoStatus(supabase, p.so?.id);
+      });
     }
+    const soIds = Array.from(new Set(ok.map((p) => p.so?.id).filter((id): id is number => !!id)));
+    await Promise.all(soIds.map((id) => refreshSoStatus(supabase, id)));
     revalidatePath("/so-reguler/do");
     revalidatePath("/so-reguler/so");
     revalidatePath("/stock");

@@ -5,7 +5,7 @@ import { fetchMrItemPrConvertedQty } from "@/lib/procurement-status";
 import { fetchPrItemConvertedQty, isPrItemRejected } from "@/lib/pr-po-coverage";
 import { computeSoItemRemaining, fetchSoItemFulfillment } from "@/lib/so-reguler";
 import { type ImportCtx, type ImportHandler, codeVariants, fetchIn, firstValue, groupRows, keyOf, loadCabang, looseKey, matchBarang, num, savedErr, str } from "./common";
-import { docResults, existingCodes, resolveDocItems } from "./docs";
+import { type DocInsert, docResults, existingCodes, insertDocsBatch, resolveDocItems } from "./docs";
 import { loadApprovalTemplate, mrStyleApprovals, prStyleApprovals } from "./approvals";
 
 const isRiwayat = (ctx: ImportCtx) => ctx.options.mode === "riwayat";
@@ -88,6 +88,7 @@ export const mrHandler: ImportHandler = {
     const markErr = (p: (typeof plans)[number], msg: string) => {
       for (const x of docResults(p.list, p.code, "error", msg)) byRow.set(x.row, x);
     };
+    const riwayatDocs: DocInsert<(typeof plans)[number]>[] = [];
     for (const p of plans) {
       if (!riwayat) {
         const res: any = await createMaterialRequest({
@@ -113,9 +114,10 @@ export const mrHandler: ImportHandler = {
         else if (p.head.keterangan && res?.data?.id) await supabase.from("mrs").update({ mr_remarks: p.head.keterangan }).eq("id", res.data.id);
         continue;
       }
-      const { data: mr, error } = await supabase
-        .from("mrs")
-        .insert({
+      riwayatDocs.push({
+        plan: p,
+        code: p.code,
+        header: {
           mr_kode: p.code,
           cabang_id: p.cabangId,
           mr_pic: ctx.userName,
@@ -127,16 +129,8 @@ export const mrHandler: ImportHandler = {
           mr_status: "approved",
           approvals: [],
           mr_is_import: true,
-        })
-        .select("id")
-        .single();
-      if (error || !mr) {
-        markErr(p, error?.message || "Gagal membuat MR");
-        continue;
-      }
-      const { error: itemErr } = await supabase.from("mr_items").insert(
-        p.items.map((i) => ({
-          mr_id: mr.id,
+        },
+        items: p.items.map((i) => ({
           part_id: i.part_id,
           part_number: i.part_number,
           part_name: i.part_name,
@@ -147,12 +141,16 @@ export const mrHandler: ImportHandler = {
           qty_pr: i.qty,
           qty_sharestock_total: 0,
         })),
-      );
-      if (itemErr) {
-        await supabase.from("mrs").delete().eq("id", mr.id);
-        markErr(p, itemErr.message);
-      }
+      });
     }
+
+    // Riwayat: semua MR batch ini diinsert sekaligus (header + item).
+    const saved = await insertDocsBatch(
+      supabase,
+      { headerTable: "mrs", codeColumn: "mr_kode", itemTable: "mr_items", fk: "mr_id" },
+      riwayatDocs,
+    );
+    for (const s of saved) if (s.error) markErr(s.plan, s.error);
     revalidatePath("/mr");
     return rows.map((r) => byRow.get(r.row)!);
   },

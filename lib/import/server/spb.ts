@@ -2,7 +2,7 @@ import { revalidatePath } from "next/cache";
 import type { ImportRowResult } from "../types";
 import { createSpb } from "@/services/spb-actions";
 import { type ImportHandler, firstValue, groupRows, keyOf, loadCabang, matchBarang, num, savedErr, str } from "./common";
-import { StockCache, cutStock, docResults, existingCodes, resolveDocItems, sumByPart } from "./docs";
+import { type DocInsert, StockCache, cutStockBatch, docResults, existingCodes, insertDocsBatch, resolveDocItems, sumByPart } from "./docs";
 
 export const spbHandler: ImportHandler = {
   async run(ctx, rows) {
@@ -84,6 +84,7 @@ export const spbHandler: ImportHandler = {
     const markErr = (p: Plan, msg: string) => {
       for (const x of docResults(p.list, p.code, "error", msg)) byRow.set(x.row, x);
     };
+    const riwayatDocs: DocInsert<Plan>[] = [];
     for (const p of plans) {
       const details = p.items.map((i) => ({
         part_id: i.part_id,
@@ -113,9 +114,10 @@ export const spbHandler: ImportHandler = {
         if (res?.error) markErr(p, savedErr(res.error));
         continue;
       }
-      const { data: spb, error } = await supabase
-        .from("spb")
-        .insert({
+      riwayatDocs.push({
+        plan: p,
+        code: p.code,
+        header: {
           spb_no: p.code,
           ...p.head,
           spb_status: "DONE QUOT",
@@ -127,30 +129,35 @@ export const spbHandler: ImportHandler = {
           approval_status: "completed",
           completed_at: new Date().toISOString(),
           spb_is_import: true,
-        })
-        .select("id")
-        .single();
-      if (error || !spb) {
-        markErr(p, error?.message || "Gagal membuat SPB");
-        continue;
-      }
-      const { error: dErr } = await supabase.from("spb_details").insert(details.map((d) => ({ ...d, spb_id: spb.id })));
-      if (dErr) {
-        await supabase.from("spb").delete().eq("id", spb.id);
-        markErr(p, dErr.message);
-        continue;
-      }
-      if (potong) {
-        const err = await cutStock(supabase, {
+        },
+        items: details,
+      });
+    }
+
+    // Riwayat: semua SPB batch ini diinsert sekaligus, stok dipotong sekaligus.
+    const saved = await insertDocsBatch(
+      supabase,
+      { headerTable: "spb", codeColumn: "spb_no", itemTable: "spb_details", fk: "spb_id" },
+      riwayatDocs,
+    );
+    for (const s of saved) if (s.error) markErr(s.plan, s.error);
+    if (potong) {
+      const ok = saved.filter((s) => !s.error).map((s) => s.plan);
+      const errs = await cutStockBatch(
+        supabase,
+        ok.map((p) => ({
           cabangId: p.cab.id,
           items: p.items,
           type: "SPB_OUT",
           reference: p.code,
           userId: ctx.userId,
           note: () => `Stock out dari SPB ${p.code} (import riwayat)`,
-        });
+        })),
+      );
+      ok.forEach((p, i) => {
+        const err = errs[i];
         if (err) for (const rw of p.list) byRow.set(rw.row, { ...byRow.get(rw.row)!, warnings: [...(byRow.get(rw.row)?.warnings || []), err] });
-      }
+      });
     }
     revalidatePath("/spb");
     revalidatePath("/spb/report");

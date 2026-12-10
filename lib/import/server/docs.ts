@@ -149,17 +149,118 @@ export function sumByPart(items: { part_id: number; qty: number }[]) {
  * Potong stok gudang per part (atomik, boleh minus) + 1 stock_movement per
  * item. Dipakai mode Riwayat (mode Normal memakai fungsi create aplikasi).
  */
-export async function cutStock(
+export type CutStockParams = {
+  cabangId: number;
+  items: { part_id: number; part_number: string; part_name: string; qty: number }[];
+  type: string;
+  reference: string;
+  note: (i: { part_number: string; part_name: string; qty: number }) => string;
+  userId: string;
+};
+
+/**
+ * cutStock untuk banyak dokumen sekaligus (satu RPC). Hasil: error per
+ * dokumen (null = sukses), sesuai urutan `list`. Kalau RPC gabungan gagal,
+ * diulang per dokumen supaya error tertuju ke dokumen yang benar.
+ */
+export async function cutStockBatch(supabase: any, list: CutStockParams[]): Promise<(string | null)[]> {
+  if (list.length === 0) return [];
+  const res = await applyStockChanges(
+    supabase,
+    list.flatMap((params) =>
+      Array.from(sumByPart(params.items)).map(([partId, qty]) => ({
+        loc: { partId, cabangId: params.cabangId },
+        delta: -qty,
+        allowNegative: true,
+        label: params.items.find((i) => i.part_id === partId)?.part_number,
+      })),
+    ),
+    list.flatMap((params) =>
+      params.items.map((i) => ({
+        part_id: i.part_id,
+        cabang_id: params.cabangId,
+        qty_change: -i.qty,
+        type: params.type,
+        reference_id: params.reference,
+        created_by: params.userId,
+        notes: params.note(i),
+      })),
+    ),
+  );
+  if (res.ok) return list.map(() => null);
+  const out: (string | null)[] = [];
+  for (const params of list) out.push(await cutStock(supabase, params));
+  return out;
+}
+
+export type DocInsert<P> = {
+  plan: P;
+  /** Nilai kolom kode unik di header (dipakai memetakan id hasil insert). */
+  code: string;
+  header: Record<string, unknown>;
+  /** Baris item TANPA kolom FK ke header (diisi otomatis). */
+  items: Record<string, unknown>[];
+};
+
+export type DocInsertResult<P> = { plan: P; id: number | null; error: string | null };
+
+/**
+ * Insert banyak dokumen (header + item) dengan 2 query: semua header
+ * sekaligus, lalu semua item sekaligus. Kalau batch gagal (mis. satu dokumen
+ * melanggar constraint), header yang sudah masuk dihapus lalu diulang per
+ * dokumen -- 1 dokumen tetap disimpan utuh atau tidak sama sekali, dan error
+ * tertuju ke dokumen yang salah.
+ */
+export async function insertDocsBatch<P>(
   supabase: any,
-  params: {
-    cabangId: number;
-    items: { part_id: number; part_number: string; part_name: string; qty: number }[];
-    type: string;
-    reference: string;
-    note: (i: { part_number: string; part_name: string; qty: number }) => string;
-    userId: string;
-  },
-) {
+  cfg: { headerTable: string; codeColumn: string; itemTable: string; fk: string },
+  docs: DocInsert<P>[],
+): Promise<DocInsertResult<P>[]> {
+  if (docs.length === 0) return [];
+  const { headerTable, codeColumn, itemTable, fk } = cfg;
+
+  const { data: inserted, error } = await supabase
+    .from(headerTable)
+    .insert(docs.map((d) => d.header))
+    .select(`id, ${codeColumn}`);
+  if (!error && inserted && inserted.length === docs.length) {
+    const idByCode = new Map<string, number>(inserted.map((r: any) => [String(r[codeColumn]), r.id]));
+    if (docs.every((d) => idByCode.has(d.code))) {
+      const allItems = docs.flatMap((d) => d.items.map((it) => ({ ...it, [fk]: idByCode.get(d.code) })));
+      const { error: itemErr } = allItems.length
+        ? await supabase.from(itemTable).insert(allItems)
+        : { error: null };
+      if (!itemErr) return docs.map((d) => ({ plan: d.plan, id: idByCode.get(d.code)!, error: null }));
+    }
+    await supabase.from(headerTable).delete().in("id", inserted.map((r: any) => r.id));
+  }
+
+  // Fallback per dokumen.
+  const out: DocInsertResult<P>[] = [];
+  for (const d of docs) {
+    const { data: head, error: headErr } = await supabase
+      .from(headerTable)
+      .insert(d.header)
+      .select("id")
+      .single();
+    if (headErr || !head) {
+      out.push({ plan: d.plan, id: null, error: headErr?.message || "Gagal membuat dokumen" });
+      continue;
+    }
+    const { error: itemErr } = d.items.length
+      ? await supabase.from(itemTable).insert(d.items.map((it) => ({ ...it, [fk]: head.id })))
+      : { error: null };
+    if (itemErr) {
+      await supabase.from(headerTable).delete().eq("id", head.id);
+      out.push({ plan: d.plan, id: null, error: itemErr.message });
+      continue;
+    }
+    out.push({ plan: d.plan, id: head.id, error: null });
+  }
+  return out;
+}
+
+export async function cutStock(supabase: any, params: CutStockParams) {
   const res = await applyStockChanges(
     supabase,
     Array.from(sumByPart(params.items)).map(([partId, qty]) => ({
