@@ -3,14 +3,14 @@
 import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import {
-  applyMrConversionStatus,
-  applyPrCompletionStatus,
-  applyPrConversionStatus,
   fetchPoSourcePrIds,
   syncPoReceiveAndCompletion,
+  forEachLimit,
+  refreshPrStatuses,
+  refreshMrConversionStatuses,
 } from "@/lib/procurement-status";
 import { recomputeMrItemsFulfillment } from "@/lib/mr-fulfillment";
-import { fetchPoSoIds, refreshSoStatus } from "@/lib/so-reguler";
+import { fetchPoSoIds, refreshSoStatuses } from "@/lib/so-reguler";
 
 export type CascadeDeleteDocType = "mr" | "pr" | "po" | "receive" | "delivery" | "item_transfer";
 
@@ -241,21 +241,21 @@ async function collectCascadeSurvivors(
 async function recomputeCascadeSurvivors(supabase: any, s: CascadeSurvivors) {
   const uniq = (a: number[]) => Array.from(new Set(a.filter(Boolean)));
   try {
-    for (const poId of uniq(s.poIds)) {
-      const { data: exists } = await supabase.from("pos").select("id").eq("id", poId).maybeSingle();
-      if (exists) await syncPoReceiveAndCompletion(supabase, poId);
-    }
-    for (const prId of uniq(s.prIds)) {
-      await applyPrConversionStatus(supabase, prId);
-      await applyPrCompletionStatus(supabase, prId);
-    }
-    for (const mrId of uniq(s.mrIds)) await applyMrConversionStatus(supabase, mrId);
+    const poIds = uniq(s.poIds);
+    const { data: livePos } = poIds.length
+      ? await supabase.from("pos").select("id").in("id", poIds)
+      : { data: [] as any[] };
+    await forEachLimit<number>((livePos || []).map((r: any) => r.id), (poId) =>
+      syncPoReceiveAndCompletion(supabase, poId),
+    );
+    await refreshPrStatuses(supabase, uniq(s.prIds));
+    await refreshMrConversionStatuses(supabase, uniq(s.mrIds));
     const { data: liveItems } = uniq(s.mrItemIds).length
       ? await supabase.from("mr_items").select("id").in("id", uniq(s.mrItemIds))
       : { data: [] as any[] };
     const liveIds = (liveItems || []).map((r: any) => r.id);
     if (liveIds.length > 0) await recomputeMrItemsFulfillment(supabase, liveIds);
-    for (const soId of uniq(s.soIds)) await refreshSoStatus(supabase, soId);
+    await refreshSoStatuses(supabase, uniq(s.soIds));
   } catch (e) {
     console.error("Gagal menghitung ulang dokumen terdampak cascade delete:", e);
   }

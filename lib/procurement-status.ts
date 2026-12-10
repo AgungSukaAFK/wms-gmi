@@ -14,6 +14,43 @@ function rel(row: any, key: string) {
 }
 
 /**
+ * Jalankan `fn` untuk tiap id unik secara paralel, maksimal `limit` sekaligus.
+ * Status turunan tiap dokumen hanya meng-update baris dokumen itu sendiri,
+ * jadi aman dihitung bersamaan -- jauh lebih cepat dari satu per satu ke VPS.
+ */
+export async function forEachLimit<T>(
+  ids: Iterable<T | null | undefined>,
+  fn: (id: T) => Promise<unknown>,
+  limit = 6,
+): Promise<void> {
+  const queue = Array.from(new Set(Array.from(ids).filter((id): id is T => id != null)));
+  const worker = async () => {
+    for (let id = queue.shift(); id !== undefined; id = queue.shift()) await fn(id);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, worker));
+}
+
+/** mr_convert_status untuk banyak MR (paralel). */
+export function refreshMrConversionStatuses(supabase: any, mrIds: Iterable<number | null | undefined>) {
+  return forEachLimit(mrIds, (id) => applyMrConversionStatus(supabase, id));
+}
+
+/**
+ * Status PR untuk banyak PR (paralel antar PR; per PR tetap berurutan:
+ * konversi dulu baru completion).
+ */
+export function refreshPrStatuses(
+  supabase: any,
+  prIds: Iterable<number | null | undefined>,
+  opts: { conversion?: boolean; completion?: boolean } = { conversion: true, completion: true },
+) {
+  return forEachLimit(prIds, async (id) => {
+    if (opts.conversion) await applyPrConversionStatus(supabase, id);
+    if (opts.completion) await applyPrCompletionStatus(supabase, id);
+  });
+}
+
+/**
  * Qty item MR yang sudah dikonversi ke PR aktif: PR tidak rejected DAN item
  * PR-nya tidak ditolak per-item oleh approver.
  */
@@ -73,17 +110,12 @@ export async function applyPrConversionStatus(supabase: any, prId: number) {
  * PO-nya direvisi naik / dihapus) dikembalikan ke approved.
  */
 export async function applyPrCompletionStatus(supabase: any, prId: number) {
-  const { data: pr } = await supabase
-    .from("prs")
-    .select("pr_status")
-    .eq("id", prId)
-    .maybeSingle();
+  const [{ data: pr }, { data: allItems }] = await Promise.all([
+    supabase.from("prs").select("pr_status").eq("id", prId).maybeSingle(),
+    supabase.from("pr_items").select("id, qty, status").eq("pr_id", prId),
+  ]);
   if (!pr || !["approved", "completed"].includes(pr.pr_status)) return;
 
-  const { data: allItems } = await supabase
-    .from("pr_items")
-    .select("id, qty, status")
-    .eq("pr_id", prId);
   const items = (allItems || []).filter((i: any) => !isPrItemRejected(i));
 
   let done = false;
@@ -169,9 +201,7 @@ export async function syncPoReceiveAndCompletion(supabase: any, poId: number) {
     await supabase.from("pos").update(patch).eq("id", poId);
   }
 
-  for (const prId of await fetchPoSourcePrIds(supabase, poId)) {
-    await applyPrCompletionStatus(supabase, prId);
-  }
+  await refreshPrStatuses(supabase, await fetchPoSourcePrIds(supabase, poId), { completion: true });
 }
 
 /**

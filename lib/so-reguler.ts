@@ -310,8 +310,12 @@ export async function refreshSoStatuses(
   supabase: any,
   soIds: (number | null | undefined)[],
 ) {
-  const uniq = Array.from(new Set(soIds.filter((id): id is number => Boolean(id))));
-  for (const id of uniq) await refreshSoStatus(supabase, id);
+  // Paralel (maks 6 sekaligus): tiap SO hanya meng-update barisnya sendiri.
+  const queue = Array.from(new Set(soIds.filter((id): id is number => Boolean(id))));
+  const worker = async () => {
+    for (let id = queue.shift(); id !== undefined; id = queue.shift()) await refreshSoStatus(supabase, id);
+  };
+  await Promise.all(Array.from({ length: Math.min(6, queue.length) }, worker));
 }
 
 /**

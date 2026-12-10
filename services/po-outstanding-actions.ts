@@ -4,8 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { fetchPrItemConvertedQty, isPrItemRejected } from "@/lib/pr-po-coverage";
 import {
-  applyPrCompletionStatus,
-  applyPrConversionStatus,
+  refreshPrStatuses,
 } from "@/lib/procurement-status";
 
 // PO Outstanding (import ERP, lihat lib/po-outstanding.ts): item dihubungkan
@@ -61,10 +60,7 @@ async function fetchLockedPoItemIds(supabase: any, poItemIds: number[]) {
 }
 
 async function refreshPrs(supabase: any, prIds: Iterable<number>) {
-  for (const prId of new Set(prIds)) {
-    await applyPrConversionStatus(supabase, prId);
-    await applyPrCompletionStatus(supabase, prId);
-  }
+  await refreshPrStatuses(supabase, prIds);
 }
 
 // pos.pr_id = PR pertama yang terhubung (referensi tampilan lama), null kalau

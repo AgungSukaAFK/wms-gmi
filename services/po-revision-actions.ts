@@ -4,10 +4,9 @@ import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { fetchPrItemConvertedQty, isPrItemRejected } from "@/lib/pr-po-coverage";
 import {
-  applyPrCompletionStatus,
-  applyPrConversionStatus,
   fetchPoItemPendingReceiveQty,
   syncPoReceiveAndCompletion,
+  refreshPrStatuses,
 } from "@/lib/procurement-status";
 import {
   computeSoItemRemaining,
@@ -816,9 +815,7 @@ export async function revisePurchaseOrder(
       [...currentItems, ...afterItems].map((i: any) => i.pr_id).filter(Boolean) as number[],
     ),
   );
-  for (const prId of involvedPrIds) {
-    await applyPrConversionStatus(supabase, prId);
-  }
+  await refreshPrStatuses(supabase, involvedPrIds, { conversion: true });
   // PO tanpa step approval tersisa langsung approved -> bisa langsung
   // completed kalau penerimaannya sudah penuh. PR sumber (yang mungkin
   // completed) dievaluasi ulang: qty PO yang naik / PO yang kembali open
@@ -827,9 +824,7 @@ export async function revisePurchaseOrder(
   // mengembalikan completed -> approved (closed tetap closed).
   if (["approved", "completed", "closed"].includes(newStatus))
     await syncPoReceiveAndCompletion(supabase, poId);
-  for (const prId of involvedPrIds) {
-    await applyPrCompletionStatus(supabase, prId);
-  }
+  await refreshPrStatuses(supabase, involvedPrIds, { completion: true });
   // SO yang dilepas dari PO juga disegarkan (qty-nya bebas lagi).
   const touchedSoIds = Array.from(new Set([...soIdsBefore, ...soIdsAfter]));
   if (touchedSoIds.length > 0) await refreshSoStatuses(supabase, touchedSoIds);

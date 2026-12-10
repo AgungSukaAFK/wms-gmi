@@ -15,6 +15,8 @@ import {
   fetchPoItemPendingReceiveQty,
   fetchPoSourcePrIds,
   syncPoReceiveAndCompletion,
+  refreshPrStatuses,
+  refreshMrConversionStatuses,
 } from "@/lib/procurement-status";
 import { applyReceiveCompletion } from "@/lib/receive-posting";
 import {
@@ -1177,7 +1179,7 @@ export async function updatePRStatus(prId: number, status: string) {
   await applyPrConversionStatus(supabase, prId);
   await applyPrCompletionStatus(supabase, prId);
   const mrIds = Array.from(new Set((items || []).map((i: any) => i.mr_id).filter(Boolean))) as number[];
-  for (const mrId of mrIds) await applyMrConversionStatus(supabase, mrId);
+  await refreshMrConversionStatuses(supabase, mrIds);
 
   revalidatePath("/pr");
   return { success: true };
@@ -2747,9 +2749,7 @@ export async function rejectPO(poId: number, reason: string) {
   if (error) return { error: error.message };
 
   // Rejection frees up the converted qty on source PR(s) for reconversion.
-  for (const prId of await fetchPoSourcePrIds(supabase, poId)) {
-    await applyPrConversionStatus(supabase, prId);
-  }
+  await refreshPrStatuses(supabase, await fetchPoSourcePrIds(supabase, poId), { conversion: true });
   // Rejection juga membebaskan qty SO (semua SO di PO ini) untuk di-PO ulang
   // / langsung DO.
   await refreshSoStatuses(supabase, await fetchPoSoIds(supabase, poId));
@@ -2825,10 +2825,7 @@ export async function deletePO(poId: number) {
   const sourceSoIds = await fetchPoSoIds(supabase, poId);
   const { error } = await supabase.from("pos").delete().eq("id", poId);
   if (error) return { error: error.message };
-  for (const prId of sourcePrIds) {
-    await applyPrConversionStatus(supabase, prId);
-    await applyPrCompletionStatus(supabase, prId);
-  }
+  await refreshPrStatuses(supabase, sourcePrIds);
   await refreshSoStatuses(supabase, sourceSoIds);
   revalidatePath("/po");
   revalidatePath("/pr");

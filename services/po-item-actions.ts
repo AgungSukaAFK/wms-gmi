@@ -6,11 +6,10 @@
 import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import {
-  applyPrCompletionStatus,
-  applyPrConversionStatus,
   fetchPoItemPendingReceiveQty,
   fetchPoSourcePrIds,
   syncPoReceiveAndCompletion,
+  refreshPrStatuses,
 } from "@/lib/procurement-status";
 import {
   computeSoItemRemaining,
@@ -202,10 +201,7 @@ export async function cancelPoItem(poItemId: number, reason: string) {
   // Penerimaan (item batal = qty diterima -> selesai), konversi & completion
   // PR sumber, status SO.
   await syncPoReceiveAndCompletion(supabase, po.id);
-  for (const prId of sourcePrIds) {
-    await applyPrConversionStatus(supabase, prId);
-    await applyPrCompletionStatus(supabase, prId);
-  }
+  await refreshPrStatuses(supabase, sourcePrIds);
   if (po.po_jenis === "so" || po.so_id)
     await refreshSoStatuses(supabase, await fetchPoSoIds(supabase, po.id));
 
@@ -534,10 +530,7 @@ export async function restorePoItem(poItemId: number, qty: number, reason: strin
 
   const sourcePrIds = await fetchPoSourcePrIds(supabase, po.id);
   await syncPoReceiveAndCompletion(supabase, po.id);
-  for (const prId of sourcePrIds) {
-    await applyPrConversionStatus(supabase, prId);
-    await applyPrCompletionStatus(supabase, prId);
-  }
+  await refreshPrStatuses(supabase, sourcePrIds);
   if (po.po_jenis === "so" || po.so_id)
     await refreshSoStatuses(supabase, await fetchPoSoIds(supabase, po.id));
 

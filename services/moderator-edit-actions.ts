@@ -21,6 +21,7 @@ import {
   fetchPoItemPendingReceiveQty,
   fetchPoSourcePrIds,
   syncPoReceiveAndCompletion,
+  refreshPrStatuses,
 } from "@/lib/procurement-status";
 import { recomputeMrFulfillmentForMrs } from "@/lib/mr-fulfillment";
 
@@ -1420,10 +1421,7 @@ export async function moderatorEditPO(poId: number, payload: ModeratorPoEditPayl
     );
     for (const id of await fetchPoSourcePrIds(supabase, poId)) involvedPrIds.add(id);
     await syncPoReceiveAndCompletion(supabase, poId);
-    for (const prId of involvedPrIds) {
-      await _recomputePrConvertStatus(prId, supabase);
-      await applyPrCompletionStatus(supabase, prId);
-    }
+    await refreshPrStatuses(supabase, involvedPrIds);
   }
 
   // 8. Audit log.
