@@ -263,13 +263,13 @@ export const IMPORT_DEFINITIONS: ImportDefinition[] = [
     category: "update",
     summary: "Catat penerimaan barang PO sekaligus untuk banyak PO.",
     effects: [
-      "1 No RI = 1 dokumen Receive Item untuk 1 PO. Qty tidak boleh melebihi sisa PO yang belum diterima.",
+      "1 No RI = 1 dokumen Receive Item, boleh berisi barang dari beberapa PO. Qty tidak boleh melebihi sisa PO yang belum diterima.",
       "Mode Normal: RI masuk alur approval Receive Item (template dipilih di bawah); stok bertambah setelah approval terakhir.",
       "Mode Riwayat: RI langsung selesai tanpa approval; stok gudang penerima langsung bertambah, qty diterima PO & status PO/PR/MR ikut diperbarui.",
       "PO harus berstatus approved (sama seperti form RI).",
     ],
     rules: [
-      "1 baris = 1 barang. Baris dengan No RI sama = 1 dokumen RI; No PO & Tgl Terima harus sama di semua baris RI itu.",
+      "1 baris = 1 barang. Baris dengan No RI sama = 1 dokumen RI; Tgl Terima harus sama di semua baris RI itu. No PO diisi per barang dan boleh berbeda.",
       "No RI yang sudah ada di WMS dilewati.",
       "Gudang Penerima kosong = gudang PO.",
       "Download template “isi data saat ini” untuk mendapatkan daftar barang PO yang belum diterima beserta sisa qty-nya; isi No RI & Tgl Terima, sesuaikan qty, dan HAPUS baris barang yang tidak diterima.",
@@ -277,16 +277,16 @@ export const IMPORT_DEFINITIONS: ImportDefinition[] = [
     sheetName: "Receive Item",
     columns: [
       { key: "ri_kode", header: "No RI", type: "text", required: true, group: "DOKUMEN", description: "Nomor dokumen Receive Item (unik).", example: "RI-GMI-2026-10-001", width: 20 },
-      { key: "po_kode", header: "No PO", type: "text", required: true, group: "DOKUMEN", description: "Nomor PO yang barangnya diterima.", example: "25855", width: 12 },
       tanggal("ri_tanggal", "Tgl Terima", "Tanggal barang diterima.", { required: true, group: "DOKUMEN" }),
       { key: "ri_keterangan", header: "Keterangan", type: "text", group: "DOKUMEN", description: "Keterangan RI (opsional, mis. nomor surat jalan).", example: "SJ 12345", width: 24 },
+      { key: "po_kode", header: "No PO", type: "text", required: true, group: "BARANG", description: "Nomor PO asal barang ini. Satu RI boleh berisi beberapa PO.", example: "25855", width: 12 },
       partNumber({ group: "BARANG", description: "Part number barang di PO tersebut." }),
       { key: "qty", header: "Qty Terima", type: "int", required: true, min: 1, group: "BARANG", description: "Qty diterima (bilangan bulat > 0).", example: 10, width: 10 },
       gudang("gudang_penerima", "Gudang Penerima", "Gudang tempat barang diterima. Kosong = gudang PO.", { group: "BARANG" }),
       { key: "sisa_po", header: "Sisa PO", type: "int", infoOnly: true, group: "BARANG", description: "Info saja: sisa qty PO yang belum diterima saat template diunduh.", width: 9 },
     ],
     docKey: ["ri_kode"],
-    docHeader: ["po_kode", "ri_tanggal", "ri_keterangan"],
+    docHeader: ["ri_tanggal", "ri_keterangan"],
     options: [
       modeOption(
         "RI dibuat berstatus menunggu approval sesuai template; stok bertambah setelah disetujui.",

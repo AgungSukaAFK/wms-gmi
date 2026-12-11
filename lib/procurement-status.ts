@@ -227,3 +227,17 @@ export async function fetchPoItemPendingReceiveQty(
   }
   return map;
 }
+
+/**
+ * PO sudah punya RI yang belum ditolak (termasuk menunggu approval)? Dicek
+ * lewat receive_items: receives.po_id cuma menyimpan PO pertama dari RI
+ * multi-PO.
+ */
+export async function poHasActiveReceive(supabase: any, poId: number): Promise<boolean> {
+  const { count } = await supabase
+    .from("receive_items")
+    .select("id, receives!inner(ri_status)", { count: "exact", head: true })
+    .eq("po_id", poId)
+    .neq("receives.ri_status", "rejected");
+  return (count || 0) > 0;
+}

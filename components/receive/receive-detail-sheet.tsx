@@ -161,7 +161,9 @@ export function ReceiveDetailSheet({
 
     const { data: riItems } = await supabase
       .from("receive_items")
-      .select("id, part_number, part_name, satuan, qty, mr_id, part_id, po_item_id")
+      .select(
+        "id, part_number, part_name, satuan, qty, mr_id, part_id, po_item_id, penerima:cabang_penerima_id(nama_cabang), pos(id, po_kode, cabang(nama_cabang), prs(cabang(nama_cabang)))",
+      )
       .eq("ri_id", id)
       .order("id");
 
@@ -171,6 +173,22 @@ export function ReceiveDetailSheet({
     const rev = await getReceiveRevisions(id);
     setRevisions(rev.data || []);
   };
+
+  // PO & lokasi diambil dari item (RI bisa multi-PO / multi-gudang). Header RI
+  // hanya cadangan untuk RI lama tanpa gudang penerima per item.
+  const uniqNames = (names: (string | null | undefined)[], fallback?: string | null) => {
+    const found = Array.from(new Set(names.filter((n): n is string => Boolean(n))));
+    return found.length ? found : [fallback || "-"];
+  };
+  const poKodes = uniqNames(items.map((i) => i.pos?.po_kode), receive?.pos?.po_kode);
+  const lokasiSumber = uniqNames(
+    items.map((i) => i.pos?.prs?.cabang?.nama_cabang || i.pos?.cabang?.nama_cabang),
+    receive?.cabang?.nama_cabang,
+  );
+  const lokasiDiterima = uniqNames(
+    items.map((i) => i.penerima?.nama_cabang),
+    receive?.cabang?.nama_cabang,
+  );
 
   const totalQty = items.reduce((sum, i) => sum + (i.qty || 0), 0);
   const approvals: any[] = receive?.approvals ?? [];
@@ -485,24 +503,33 @@ export function ReceiveDetailSheet({
                   )}
                 </div>
 
-                {/* Lokasi */}
-                <div className="space-y-1.5">
-                  <p className="text-[9px] font-black uppercase text-muted-foreground flex items-center gap-1">
-                    <Building2 className="h-3 w-3" /> Lokasi / Cabang
-                  </p>
-                  <p className="text-sm font-semibold text-foreground">
-                    {receive.cabang?.nama_cabang || "-"}
-                  </p>
-                </div>
+                {/* Lokasi sumber (PO) & lokasi barang mendarat */}
+                {[
+                  { label: "Lokasi Sumber (PO)", names: lokasiSumber },
+                  { label: "Lokasi Diterima", names: lokasiDiterima },
+                ].map(({ label, names }) => (
+                  <div key={label} className="space-y-1.5">
+                    <p className="text-[9px] font-black uppercase text-muted-foreground flex items-center gap-1">
+                      <Building2 className="h-3 w-3" /> {label}
+                    </p>
+                    {names.map((name) => (
+                      <p key={name} className="text-sm font-semibold text-foreground">
+                        {name}
+                      </p>
+                    ))}
+                  </div>
+                ))}
 
                 {/* PO Referensi */}
-                <div className="space-y-1.5">
+                <div className="col-span-2 space-y-1.5">
                   <p className="text-[9px] font-black uppercase text-muted-foreground flex items-center gap-1">
                     <ShoppingCart className="h-3 w-3" /> No. Purchase Order
                   </p>
-                  <p className="text-sm font-bold text-foreground">
-                    {receive.pos?.po_kode || "-"}
-                  </p>
+                  {poKodes.map((kode) => (
+                    <p key={kode} className="text-sm font-bold text-foreground">
+                      {kode}
+                    </p>
+                  ))}
                 </div>
 
                 {/* Keterangan */}
@@ -825,6 +852,13 @@ export function ReceiveDetailSheet({
                               <span className="text-[10px] font-medium text-muted-foreground uppercase leading-snug">
                                 {item.part_name}
                               </span>
+                              {(poKodes.length > 1 || lokasiDiterima.length > 1) && (
+                                <p className="mt-0.5 text-[10px] text-muted-foreground">
+                                  {[item.pos?.po_kode, item.penerima?.nama_cabang]
+                                    .filter(Boolean)
+                                    .join(" → ")}
+                                </p>
+                              )}
                             </TableCell>
                             <TableCell className="text-right pr-4">
                               {modEditMode && !modItemsLocked ? (

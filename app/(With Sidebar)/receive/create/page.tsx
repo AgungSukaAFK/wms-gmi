@@ -24,6 +24,8 @@ import {
   Building2,
   Calendar,
   Loader2,
+  Check,
+  X,
   CheckCircle2,
   User,
   ShoppingCart,
@@ -70,7 +72,26 @@ import {
 } from "@/lib/po-non-pr";
 import { getSessionUser } from "@/lib/supabase/session-user";
 
+const PO_COLUMNS =
+  "id, po_kode, po_tanggal, po_receive_status, po_jenis, po_is_outstanding, cabang_id, cabang(nama_cabang), prs(cabang_id, cabang(nama_cabang))";
+
+const poLokasiLabel = (po: any): string =>
+  po.prs?.cabang?.nama_cabang || po.cabang?.nama_cabang || "-";
+
+// Catatan kunci gudang per PO (lihat poItemReceiveLock).
+const poLockNote = (po: any): string | null => {
+  const gudangPo = po.cabang?.nama_cabang || "-";
+  if (isNonPrPo(po))
+    return "PO Non-PR: gudang penerima dikunci ke GMI-JAKARTA, konversi ke PN PR lewat Job Costing.";
+  if (isSoPo(po))
+    return `PO dari SO Reguler: gudang penerima dikunci ke gudang penerima PO (${gudangPo}), lalu kirim ke customer lewat DO Reguler.`;
+  if (isCampuranPo(po))
+    return `PO campuran: gudang dikunci per item. Item SO ke gudang penerima PO (${gudangPo}), item Non-PR ke GMI-JAKARTA, item PR bebas.`;
+  return null;
+};
+
 interface ReceiveItem {
+  po_id: number;
   po_item_id: number;
   part_id: number;
   part_number: string;
@@ -114,7 +135,10 @@ export default function CreateReceivePage() {
   const [poSearch, setPoSearch] = useState("");
   const [debouncedPoSearch] = useDebounce(poSearch, 300);
   const [poPopoverOpen, setPoPopoverOpen] = useState(false);
-  const [selectedPo, setSelectedPo] = useState<any>(null);
+  // Satu RI bisa menerima barang dari beberapa PO; urutan = urutan dipilih.
+  const [selectedPos, setSelectedPos] = useState<any[]>([]);
+  // PO yang itemnya sedang dimuat (mencegah klik dobel).
+  const [loadingPoIds, setLoadingPoIds] = useState<number[]>([]);
   const [templates, setTemplates] = useState<any[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
 
@@ -176,21 +200,20 @@ export default function CreateReceivePage() {
     setRiTanggal(String(ri.ri_tanggal).slice(0, 10));
     setRiKeterangan(ri.ri_keterangan || "");
 
-    const [{ data: po }, { data: riItems }] = await Promise.all([
-      supabase
-        .from("pos")
-        .select(
-          "id, po_kode, po_tanggal, po_receive_status, po_jenis, po_is_outstanding, cabang_id, cabang(nama_cabang), prs(cabang_id, cabang(nama_cabang))",
-        )
-        .eq("id", ri.po_id)
-        .maybeSingle(),
-      supabase
-        .from("receive_items")
-        .select("po_item_id, qty, cabang_penerima_id")
-        .eq("ri_id", riId)
-        .order("id"),
-    ]);
-    if (!po) {
+    const { data: riItems } = await supabase
+      .from("receive_items")
+      .select("po_id, po_item_id, qty, cabang_penerima_id")
+      .eq("ri_id", riId)
+      .order("id");
+    const poIds = Array.from(
+      new Set<number>([ri.po_id, ...(riItems || []).map((i: any) => i.po_id)]),
+    );
+    const { data: riPos } = await supabase
+      .from("pos")
+      .select(PO_COLUMNS)
+      .in("id", poIds)
+      .order("id");
+    if (!riPos || riPos.length < poIds.length) {
       setRevisiError("PO asal RI tidak ditemukan.");
       setLoading(false);
       return;
@@ -203,7 +226,18 @@ export default function CreateReceivePage() {
         cabang: cur?.cabang ?? it.cabang_penerima_id ?? null,
       });
     }
-    await handleSelectPO(po, prefill);
+    const itemsPerPo: ReceiveItem[][] = [];
+    for (const po of riPos) {
+      const poItems = await fetchReceivableItems(po, prefill);
+      if (!poItems) {
+        setRevisiError(`Item PO ${(po as any).po_kode} gagal dimuat. Muat ulang halaman.`);
+        setLoading(false);
+        return;
+      }
+      itemsPerPo.push(poItems);
+    }
+    setSelectedPos(riPos);
+    setItems(itemsPerPo.flat());
     setLoading(false);
   };
 
@@ -243,9 +277,7 @@ export default function CreateReceivePage() {
     setLoading(true);
     let query = supabase
       .from("pos")
-      .select(
-        "id, po_kode, po_tanggal, po_receive_status, po_jenis, po_is_outstanding, cabang_id, cabang(nama_cabang), prs(cabang_id, cabang(nama_cabang))",
-      )
+      .select(PO_COLUMNS)
       // 'closed' = ada item dibatalkan; item aktif lainnya masih bisa diterima.
       .in("po_status", ["approved", "closed"])
       .neq("po_receive_status", "complete")
@@ -261,14 +293,38 @@ export default function CreateReceivePage() {
     setLoading(false);
   };
 
-  const handleSelectPO = async (
+  const removePo = (poId: number) => {
+    setSelectedPos((prev) => prev.filter((p) => p.id !== poId));
+    setItems((prev) => prev.filter((i) => i.po_id !== poId));
+  };
+
+  const togglePo = async (po: any) => {
+    if (loadingPoIds.includes(po.id)) return;
+    if (selectedPos.some((p) => p.id === po.id)) return removePo(po.id);
+
+    setLoadingPoIds((prev) => [...prev, po.id]);
+    try {
+      const poItems = await fetchReceivableItems(po);
+      if (!poItems) return;
+      if (poItems.length === 0) {
+        toast.warning(
+          `Semua item ${po.po_kode} sudah diterima atau masih di RI lain yang menunggu approval.`,
+        );
+        return;
+      }
+      setSelectedPos((prev) => [...prev, po]);
+      setItems((prev) => [...prev, ...poItems]);
+    } finally {
+      setLoadingPoIds((prev) => prev.filter((id) => id !== po.id));
+    }
+  };
+
+  // Item PO yang masih punya sisa untuk diterima; null = gagal (sudah di-toast).
+  const fetchReceivableItems = async (
     po: any,
     // Mode revisi: qty & gudang penerima dari RI yang ditolak (po_item_id ->).
     prefill?: Map<number, { qty: number; cabang: number | null }>,
-  ) => {
-    setSelectedPo(po);
-    setPoPopoverOpen(false);
-
+  ): Promise<ReceiveItem[] | null> => {
     // Gudang dikunci per item (lihat poItemReceiveLock):
     // - item Non-PR: wajib mendarat di GMI-JAKARTA, lalu dikonversi lewat
     //   Job Costing -- bukan dibagi ke gudang MR;
@@ -280,19 +336,22 @@ export default function CreateReceivePage() {
       if (cabang) nonPrCabangId = cabang.id;
       else if (isNonPrPo(po)) {
         toast.error(NON_PR_RECEIVE_CABANG_MISSING_MESSAGE);
-        setItems([]);
-        return;
+        return null;
       }
     }
 
     // Fetch PO items that still have qty to receive
-    const { data: poItems } = await supabase
+    const { data: poItems, error: poItemsError } = await supabase
       .from("po_items")
       .select(
         "id, part_id, part_number, part_name, satuan, qty, qty_received, mr_id, pr_item_id, so_item_id, vendor_id, vendors(vendor_name)",
       )
       .eq("po_id", po.id)
       .order("id");
+    if (poItemsError) {
+      toast.error(`Gagal memuat item ${po.po_kode}: ${poItemsError.message}`);
+      return null;
+    }
 
     // RI lain untuk PO ini yang masih menunggu approval ikut mengurangi sisa
     // (qty_received baru naik saat RI completed).
@@ -312,7 +371,7 @@ export default function CreateReceivePage() {
       );
     }
 
-    const receiveItems: ReceiveItem[] = (poItems || [])
+    return (poItems || [])
       .map((item: any) => {
         const sisa = Math.max(
           0,
@@ -329,6 +388,7 @@ export default function CreateReceivePage() {
               ? nonPrCabangId
               : null;
         return {
+        po_id: po.id,
         po_item_id: item.id,
         part_id: item.part_id,
         part_number: item.part_number,
@@ -358,14 +418,12 @@ export default function CreateReceivePage() {
         };
       })
       .filter((i: ReceiveItem) => i.qty_sisa > 0);
-
-    setItems(receiveItems);
   };
 
-  const updateQty = (idx: number, value: number) => {
+  const updateQty = (poItemId: number, value: number) => {
     setItems((prev) =>
-      prev.map((item, i) =>
-        i === idx
+      prev.map((item) =>
+        item.po_item_id === poItemId
           ? {
               ...item,
               qty_receive: Math.max(0, Math.min(item.qty_sisa, value)),
@@ -375,10 +433,12 @@ export default function CreateReceivePage() {
     );
   };
 
-  const updateCabangPenerima = (idx: number, cabangId: number) => {
+  const updateCabangPenerima = (poItemId: number, cabangId: number) => {
     setItems((prev) =>
-      prev.map((item, i) =>
-        i === idx ? { ...item, cabang_penerima_id: cabangId } : item,
+      prev.map((item) =>
+        item.po_item_id === poItemId
+          ? { ...item, cabang_penerima_id: cabangId }
+          : item,
       ),
     );
   };
@@ -404,7 +464,7 @@ export default function CreateReceivePage() {
           part_name: item.part_name,
           satuan: item.satuan,
           qty: item.qty_receive,
-          po_id: selectedPo.id,
+          po_id: item.po_id,
           mr_id: item.mr_id,
           po_item_id: item.po_item_id,
           cabang_penerima_id: item.cabang_penerima_id as number,
@@ -426,7 +486,7 @@ export default function CreateReceivePage() {
   const handleSubmit = async () => {
     if (isRevision) return handleSubmitRevision();
     if (!riKode.trim()) return toast.error("Kode RI wajib diisi");
-    if (!selectedPo) return toast.error("Pilih Purchase Order");
+    if (selectedPos.length === 0) return toast.error("Pilih Purchase Order");
     if (!selectedTemplateId)
       return toast.error("Template approval wajib dipilih");
     const activeItems = items.filter((i) => i.qty_receive > 0);
@@ -435,15 +495,23 @@ export default function CreateReceivePage() {
     if (activeItems.some((i) => !i.cabang_penerima_id))
       return toast.error("Gudang penerima wajib dipilih untuk setiap item.");
 
+    const kosong = selectedPos.filter(
+      (po) => !activeItems.some((i) => i.po_id === po.id),
+    );
+    if (kosong.length > 0)
+      return toast.error(
+        `Tidak ada item yang diterima dari ${kosong.map((p) => p.po_kode).join(", ")}. Isi qty-nya atau hapus PO tersebut.`,
+      );
+
+    // Header RI (lokasi untuk alur approval) mengikuti PO pertama.
+    const firstPo = selectedPos[0];
+
     setSubmitting(true);
     try {
       const result = await createReceive({
         ri_kode: riKode,
-        po_id: selectedPo.id,
         cabang_id:
-          selectedPo.prs?.cabang_id ??
-          selectedPo.cabang_id ??
-          userProfile?.cabang_id,
+          firstPo.prs?.cabang_id ?? firstPo.cabang_id ?? userProfile?.cabang_id,
         ri_pic: userProfile?.nama || "",
         ri_pic_id: userProfile?.id || undefined,
         ri_tanggal: riTanggal,
@@ -455,7 +523,7 @@ export default function CreateReceivePage() {
           part_name: item.part_name,
           satuan: item.satuan,
           qty: item.qty_receive,
-          po_id: selectedPo.id,
+          po_id: item.po_id,
           mr_id: item.mr_id,
           po_item_id: item.po_item_id,
           cabang_penerima_id: item.cabang_penerima_id as number,
@@ -476,6 +544,12 @@ export default function CreateReceivePage() {
   };
 
   const totalItemsToReceive = items.filter((i) => i.qty_receive > 0).length;
+  const outstandingPoIds = new Set(
+    selectedPos.filter((p) => p.po_is_outstanding).map((p) => p.id),
+  );
+  const outstandingUnlinked = items.filter(
+    (i) => outstandingPoIds.has(i.po_id) && !i.pr_item_id,
+  );
 
   return (
     <>
@@ -662,13 +736,13 @@ export default function CreateReceivePage() {
                       disabled={isRevision}
                     >
                       <Search className="h-3.5 w-3.5 text-muted-foreground" />
-                      {selectedPo ? (
+                      {selectedPos.length > 0 ? (
                         <span className="text-foreground">
-                          {selectedPo.po_kode}
+                          {selectedPos.length} PO dipilih
                         </span>
                       ) : (
                         <span className="text-muted-foreground">
-                          Cari Kode PO...
+                          Cari Kode PO (bisa lebih dari satu)...
                         </span>
                       )}
                     </Button>
@@ -694,10 +768,16 @@ export default function CreateReceivePage() {
                             <CommandItem
                               key={po.id}
                               value={po.po_kode}
-                              onSelect={() => handleSelectPO(po)}
+                              onSelect={() => togglePo(po)}
                               className="gap-3 py-3"
                             >
-                              <ShoppingCart className="h-4 w-4 text-muted-foreground shrink-0" />
+                              {loadingPoIds.includes(po.id) ? (
+                                <Loader2 className="h-4 w-4 animate-spin text-muted-foreground shrink-0" />
+                              ) : selectedPos.some((p) => p.id === po.id) ? (
+                                <Check className="h-4 w-4 text-primary shrink-0" />
+                              ) : (
+                                <ShoppingCart className="h-4 w-4 text-muted-foreground shrink-0" />
+                              )}
                               <div className="flex-1 min-w-0">
                                 <p className="font-bold text-xs uppercase">
                                   {po.po_kode}
@@ -727,6 +807,29 @@ export default function CreateReceivePage() {
                   </PopoverContent>
                 </Popover>
               </div>
+              {selectedPos.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pl-6">
+                  {selectedPos.map((po) => (
+                    <Badge
+                      key={po.id}
+                      variant="secondary"
+                      className="gap-1 text-[10px] font-bold"
+                    >
+                      {po.po_kode}
+                      {!isRevision && (
+                        <button
+                          type="button"
+                          aria-label={`Hapus ${po.po_kode}`}
+                          className="rounded-sm text-muted-foreground hover:text-destructive"
+                          onClick={() => removePo(po.id)}
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </Badge>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Keterangan */}
@@ -746,7 +849,7 @@ export default function CreateReceivePage() {
       </Content>
 
       {/* Section 2: Items */}
-      {selectedPo && (
+      {selectedPos.length > 0 && (
         <Content>
           <div className="space-y-4">
             <div className="flex items-center justify-between">
@@ -771,7 +874,7 @@ export default function CreateReceivePage() {
               <div className="flex flex-col items-center gap-2 py-10 text-muted-foreground">
                 <AlertCircle className="h-8 w-8 opacity-30" />
                 <p className="text-xs font-medium">
-                  Semua item pada PO ini sudah diterima penuh.
+                  Semua item pada PO yang dipilih sudah diterima penuh.
                 </p>
               </div>
             ) : (
@@ -780,28 +883,18 @@ export default function CreateReceivePage() {
                   <AlertCircle className="h-4 w-4 text-primary shrink-0" />
                   <p className="text-[10px] font-bold text-primary uppercase">
                     {isRevision
-                      ? "Qty terisi dari RI yang ditolak. Ubah qty / gudang, set 0 untuk menghapus item, atau isi qty item lain dari PO yang sama untuk menambahkannya."
+                      ? "Qty terisi dari RI yang ditolak. Ubah qty / gudang, set 0 untuk menghapus item, atau isi qty item lain dari PO di RI ini untuk menambahkannya."
                       : "Set qty menjadi 0 untuk melewati item tersebut."}{" "}
                     Qty tidak boleh melebihi sisa yang belum diterima.
-                    {isNonPrPo(selectedPo) &&
-                      " PO Non-PR: gudang penerima dikunci ke GMI-JAKARTA, konversi ke PN PR lewat Job Costing."}
-                    {isSoPo(selectedPo) &&
-                      ` PO dari SO Reguler: gudang penerima dikunci ke gudang penerima PO (${selectedPo?.cabang?.nama_cabang || "-"}), lalu kirim ke customer lewat DO Reguler.`}
-                    {isCampuranPo(selectedPo) &&
-                      ` PO campuran: gudang dikunci per item — item SO ke gudang penerima PO (${selectedPo?.cabang?.nama_cabang || "-"}), item Non-PR ke GMI-JAKARTA, item PR bebas.`}
                   </p>
                 </div>
-                {selectedPo?.po_is_outstanding &&
-                  items.some((i) => !i.pr_item_id) && (
+                {outstandingUnlinked.length > 0 && (
                     <div className="flex items-start gap-2 p-3 bg-warning/10 border border-warning/40 rounded-lg">
                       <AlertCircle className="h-4 w-4 text-warning shrink-0 mt-0.5" />
                       <p className="text-[10px] font-bold text-warning uppercase leading-relaxed">
-                        PO Outstanding: {items.filter((i) => !i.pr_item_id).length}{" "}
-                        item belum terhubung ke PR (
-                        {items
-                          .filter((i) => !i.pr_item_id)
-                          .map((i) => i.part_number)
-                          .join(", ")}
+                        PO Outstanding: {outstandingUnlinked.length} item belum
+                        terhubung ke PR (
+                        {outstandingUnlinked.map((i) => i.part_number).join(", ")}
                         ). Item tersebut hanya menambah stok gudang penerima dan
                         tidak memenuhi MR mana pun. Hubungkan dulu di detail PO
                         bila barangnya untuk MR — setelah ada RI, link item
@@ -838,9 +931,37 @@ export default function CreateReceivePage() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {items.map((item, idx) => (
+                      {selectedPos.map((po) => {
+                        const poItems = items.filter((i) => i.po_id === po.id);
+                        const lockNote = poLockNote(po);
+                        return (
+                        <React.Fragment key={po.id}>
+                        <TableRow className="border-b border-border/50 bg-muted/40 hover:bg-muted/40">
+                          <TableCell colSpan={7} className="px-4 py-2 whitespace-normal">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                              <span className="flex items-center gap-1.5 text-xs font-bold text-foreground">
+                                <ShoppingCart className="h-3.5 w-3.5 text-muted-foreground" />
+                                {po.po_kode}
+                              </span>
+                              <span className="flex items-center gap-1 text-[10px] font-medium text-muted-foreground">
+                                <Building2 className="h-3 w-3" />
+                                Lokasi sumber: {poLokasiLabel(po)}
+                              </span>
+                              <span className="text-[10px] font-medium text-muted-foreground">
+                                {poItems.filter((i) => i.qty_receive > 0).length} /{" "}
+                                {poItems.length} item aktif
+                              </span>
+                            </div>
+                            {lockNote && (
+                              <p className="mt-1 text-[10px] font-medium text-primary">
+                                {lockNote}
+                              </p>
+                            )}
+                          </TableCell>
+                        </TableRow>
+                        {poItems.map((item) => (
                         <TableRow
-                          key={idx}
+                          key={item.po_item_id}
                           className="border-b border-border/50 hover:bg-muted/20"
                         >
                           <TableCell className="pl-4 py-3 align-top">
@@ -901,7 +1022,7 @@ export default function CreateReceivePage() {
                                     /[^0-9]/g,
                                     "",
                                   );
-                                  updateQty(idx, raw ? parseInt(raw, 10) : 0);
+                                  updateQty(item.po_item_id, raw ? parseInt(raw, 10) : 0);
                                 }}
                                 placeholder="0"
                               />
@@ -915,7 +1036,7 @@ export default function CreateReceivePage() {
                                   : undefined
                               }
                               onValueChange={(val) =>
-                                updateCabangPenerima(idx, Number(val))
+                                updateCabangPenerima(item.po_item_id, Number(val))
                               }
                               disabled={item.cabang_locked}
                             >
@@ -932,7 +1053,10 @@ export default function CreateReceivePage() {
                             </Select>
                           </TableCell>
                         </TableRow>
-                      ))}
+                        ))}
+                        </React.Fragment>
+                        );
+                      })}
                     </TableBody>
                   </Table>
                 </div>

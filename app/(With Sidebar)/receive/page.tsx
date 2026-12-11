@@ -113,12 +113,54 @@ const RI_COLUMNS = [
   { id: "ri_kode", label: "Kode RI", sortDirection: "asc", className: `pl-5 w-40 ${RI_HEAD_CLASS}` },
   { id: "ri_tanggal", label: "Tanggal", sortDirection: "desc", className: `w-36 ${RI_HEAD_CLASS}` },
   { id: "po", label: "No. PO", className: `w-36 ${RI_HEAD_CLASS}` },
-  { id: "lokasi", label: "Lokasi", className: `w-44 ${RI_HEAD_CLASS}` },
+  { id: "lokasi_sumber", label: "Lokasi Sumber (PO)", className: `w-44 ${RI_HEAD_CLASS}` },
+  { id: "lokasi_diterima", label: "Lokasi Diterima", className: `w-44 ${RI_HEAD_CLASS}` },
   { id: "ri_pic", label: "PIC", sortDirection: "asc", className: RI_HEAD_CLASS },
   { id: "ri_status", label: "Status", sortDirection: "asc", className: `text-center w-28 ${RI_HEAD_CLASS}` },
   { id: "items", label: "Items", className: `text-center w-24 ${RI_HEAD_CLASS}` },
 ] as const satisfies readonly ReorderableColumn[];
 type RiColumnId = (typeof RI_COLUMNS)[number]["id"];
+
+// Nama unik (kosong dibuang), urutan kemunculan dipertahankan.
+const uniqNames = (names: (string | null | undefined)[]) =>
+  Array.from(new Set(names.filter((n): n is string => Boolean(n))));
+
+// Satu RI bisa berisi item dari beberapa PO dan mendarat di beberapa gudang,
+// jadi PO & lokasi diambil dari item. Header RI hanya cadangan untuk RI lama
+// tanpa gudang penerima per item (pra-revisi 2026-09-24).
+const riPoKodes = (ri: any) =>
+  uniqNames([
+    ...(ri.receive_items || []).map((i: any) => i.pos?.po_kode),
+    ...(ri.receive_items?.length ? [] : [ri.pos?.po_kode]),
+  ]);
+// Sama dengan lokasi di list PO: lokasi PR-nya, atau lokasi PO kalau tanpa PR.
+const poLokasi = (po: any) => po?.prs?.cabang?.nama_cabang || po?.cabang?.nama_cabang;
+const riLokasiSumber = (ri: any) => {
+  const names = uniqNames((ri.receive_items || []).map((i: any) => poLokasi(i.pos)));
+  return names.length ? names : uniqNames([ri.cabang?.nama_cabang]);
+};
+const riLokasiDiterima = (ri: any) => {
+  const names = uniqNames(
+    (ri.receive_items || []).map((i: any) => i.penerima?.nama_cabang),
+  );
+  return names.length ? names : uniqNames([ri.cabang?.nama_cabang]);
+};
+
+function LokasiBadges({ names }: { names: string[] }) {
+  if (names.length === 0) return <span className="text-xs text-muted-foreground">-</span>;
+  return (
+    <div className="flex flex-col items-start gap-1">
+      {names.map((name) => (
+        <Badge key={name} variant="outline" className="max-w-full gap-1 text-[10px] font-semibold">
+          <Building2 className="h-3 w-3 shrink-0 text-muted-foreground" />
+          <span className="truncate" title={name}>
+            {name}
+          </span>
+        </Badge>
+      ))}
+    </div>
+  );
+}
 
 export default function ReceiveItemPage() {
   const supabase = createClient();
@@ -140,6 +182,9 @@ export default function ReceiveItemPage() {
   const locationFilters = urlState.list("lokasi");
   const setLocationFilters = (v: string[]) =>
     urlState.set({ lokasi: v }, { resetPage: true });
+  const sumberFilters = urlState.list("sumber");
+  const setSumberFilters = (v: string[]) =>
+    urlState.set({ sumber: v }, { resetPage: true });
   const statusFilters = urlState.list("status");
   const setStatusFilters = (v: string[]) =>
     urlState.set({ status: v }, { resetPage: true });
@@ -219,12 +264,24 @@ export default function ReceiveItemPage() {
     // (jumlah item di tabel tidak ikut tersaring).
     const barangEmbed =
       filtered && barangFilter ? ", barang_cocok:receive_items!inner(id)" : "";
+    const diterimaEmbed =
+      filtered && locationFilters.length > 0
+        ? ", diterima_cocok:receive_items!inner(id)"
+        : "";
+    const sumberEmbed =
+      filtered && sumberFilters.length > 0
+        ? ", sumber_cocok:receive_items!inner(id, pos!inner(id))"
+        : "";
     let query = supabase.from("receives").select(
       `
           id, ri_kode, ri_tanggal, ri_pic, ri_keterangan, ri_status, created_at,
           cabang(id, nama_cabang),
           pos(id, po_kode),
-          receive_items(id)${barangEmbed}
+          receive_items(
+            id,
+            penerima:cabang_penerima_id(nama_cabang),
+            pos(po_kode, cabang(nama_cabang), prs(cabang(nama_cabang)))
+          )${barangEmbed}${diterimaEmbed}${sumberEmbed}
         `,
       { count: "exact" },
     );
@@ -238,7 +295,11 @@ export default function ReceiveItemPage() {
     }
 
     if (locationFilters.length > 0) {
-      query = query.in("cabang_id", locationFilters);
+      query = query.in("diterima_cocok.cabang_penerima_id", locationFilters);
+    }
+
+    if (sumberFilters.length > 0) {
+      query = query.in("sumber_cocok.pos.cabang_id", sumberFilters);
     }
 
     if (dateFrom) query = query.gte("ri_tanggal", dateFrom);
@@ -317,7 +378,7 @@ export default function ReceiveItemPage() {
     const items: any[] = await fetchInPaged(
       supabase,
       "receive_items",
-      "id, ri_id, part_number, part_name, satuan, qty, mr_id, po_item_id, cabang_penerima_id",
+      "id, ri_id, po_id, part_number, part_name, satuan, qty, mr_id, po_item_id, cabang_penerima_id",
       "ri_id",
       riRows.map((r) => r.id),
     );
@@ -399,12 +460,14 @@ export default function ReceiveItemPage() {
       }
     }
 
-    // 7. Header PO (jenis, outstanding, referensi PR teks)
+    // 7. Header PO per item (jenis, outstanding, referensi PR teks, lokasi)
     const poById = new Map<number, any>();
-    for (const ids of chunks(uniqIds(riRows.map((r) => r.pos?.id)))) {
+    for (const ids of chunks(uniqIds(items.map((i) => i.po_id)))) {
       const { data, error } = await supabase
         .from("pos")
-        .select("id, po_kode, po_jenis, po_is_outstanding, po_pr_referensi")
+        .select(
+          "id, po_kode, po_jenis, po_is_outstanding, po_pr_referensi, cabang(nama_cabang), prs(cabang(nama_cabang))",
+        )
         .in("id", ids);
       if (error) throw error;
       for (const row of data || []) poById.set(row.id, row);
@@ -432,7 +495,7 @@ export default function ReceiveItemPage() {
 
     return items.map((item, index) => {
       const ri = riById.get(item.ri_id);
-      const po = poById.get(ri?.pos?.id);
+      const po = poById.get(item.po_id);
       const poItem = poItemById.get(item.po_item_id);
       const prItem = prItemById.get(poItem?.pr_item_id);
       const mrItem = mrItemById.get(prItem?.mr_item_id);
@@ -449,8 +512,8 @@ export default function ReceiveItemPage() {
         TANGGAL: ri?.ri_tanggal || null,
         STATUS: ri?.ri_status || "-",
         PIC: ri?.ri_pic || "-",
-        "LOKASI RI": ri?.cabang?.nama_cabang || "-",
-        "GUDANG PENERIMA":
+        "LOKASI SUMBER (PO)": poLokasi(po) || ri?.cabang?.nama_cabang || "-",
+        "LOKASI DITERIMA":
           cabangById.get(item.cabang_penerima_id)?.nama_cabang ||
           ri?.cabang?.nama_cabang ||
           "-",
@@ -543,8 +606,8 @@ export default function ReceiveItemPage() {
             { header: "TANGGAL", width: 13, type: "date" },
             { header: "STATUS", width: 12, colors: DOC_STATUS_COLORS },
             W("PIC", 20, true),
-            W("LOKASI RI", 22, true),
-            W("GUDANG PENERIMA", 22, true),
+            W("LOKASI SUMBER (PO)", 22, true),
+            W("LOKASI DITERIMA", 22, true),
             W("KODE PO", 20),
             {
               header: "JENIS PO",
@@ -596,6 +659,7 @@ export default function ReceiveItemPage() {
   }, [
     debouncedSearch,
     locationFilters,
+    sumberFilters,
     statusFilters,
     asalFilters,
     barangFilter,
@@ -637,9 +701,16 @@ export default function ReceiveItemPage() {
   if (locationFilters.length > 0)
     activeFilters.push({
       key: "lokasi",
-      label: "Lokasi",
+      label: "Lokasi Diterima",
       value: optionLabels(locationOptions, locationFilters),
       onRemove: () => setLocationFilters([]),
+    });
+  if (sumberFilters.length > 0)
+    activeFilters.push({
+      key: "sumber",
+      label: "Lokasi Sumber",
+      value: optionLabels(locationOptions, sumberFilters),
+      onRemove: () => setSumberFilters([]),
     });
   if (statusFilters.length > 0)
     activeFilters.push({
@@ -698,22 +769,34 @@ export default function ReceiveItemPage() {
             </div>
           </TableCell>
         );
-      case "po":
+      case "po": {
+        const kodes = riPoKodes(ri);
         return (
           <TableCell>
-            <div className="flex items-center gap-1.5 text-xs font-bold text-foreground">
-              <ShoppingCart className="h-3 w-3 text-muted-foreground shrink-0" />
-              {ri.pos?.po_kode ?? "-"}
+            <div className="flex flex-col gap-1">
+              {(kodes.length ? kodes : ["-"]).map((kode) => (
+                <div
+                  key={kode}
+                  className="flex items-center gap-1.5 text-xs font-bold text-foreground"
+                >
+                  <ShoppingCart className="h-3 w-3 text-muted-foreground shrink-0" />
+                  {kode}
+                </div>
+              ))}
             </div>
           </TableCell>
         );
-      case "lokasi":
+      }
+      case "lokasi_sumber":
         return (
           <TableCell>
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground font-medium">
-              <Building2 className="h-3 w-3 shrink-0" />
-              {ri.cabang?.nama_cabang ?? "-"}
-            </div>
+            <LokasiBadges names={riLokasiSumber(ri)} />
+          </TableCell>
+        );
+      case "lokasi_diterima":
+        return (
+          <TableCell>
+            <LokasiBadges names={riLokasiDiterima(ri)} />
           </TableCell>
         );
       case "ri_pic":
@@ -796,7 +879,7 @@ export default function ReceiveItemPage() {
           <FilterPanel activeFilters={activeFilters} onReset={resetFilters}>
             <FilterFields>
               <FilterField
-                label="Lokasi"
+                label="Lokasi Diterima"
                 action={
                   <button
                     type="button"
@@ -815,6 +898,17 @@ export default function ReceiveItemPage() {
                   searchable
                   selected={locationFilters}
                   onChange={setLocationFilters}
+                  options={locationOptions}
+                />
+              </FilterField>
+
+              <FilterField label="Lokasi Sumber (PO)">
+                <MultiSelect
+                  placeholder="Semua Lokasi"
+                  icon={<MapPin className="h-3 w-3 text-muted-foreground" />}
+                  searchable
+                  selected={sumberFilters}
+                  onChange={setSumberFilters}
                   options={locationOptions}
                 />
               </FilterField>
@@ -895,7 +989,7 @@ export default function ReceiveItemPage() {
           <ColumnOrderReset onReset={columnOrder.resetOrder} />
         )}
         <StickyHeaderTable
-          className="min-w-[1100px]"
+          className="min-w-[1240px]"
           containerClassName="rounded-md border"
           header={
             <ReorderableHeaderRow
@@ -920,7 +1014,7 @@ export default function ReceiveItemPage() {
             {loading ? (
               Array.from({ length: limit }, (_, i) => (
                 <TableRow key={i}>
-                  <TableCell colSpan={8}>
+                  <TableCell colSpan={RI_COLUMNS.length + 1}>
                     <Skeleton className="h-8 w-full" />
                   </TableCell>
                 </TableRow>
@@ -928,7 +1022,7 @@ export default function ReceiveItemPage() {
             ) : receives.length === 0 ? (
               <TableRow>
                 <TableCell
-                  colSpan={8}
+                  colSpan={RI_COLUMNS.length + 1}
                   className="h-48 text-center text-muted-foreground/40 font-bold uppercase tracking-widest text-[11px]"
                 >
                   {activeFilters.length > 0 || debouncedSearch

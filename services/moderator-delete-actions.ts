@@ -200,16 +200,15 @@ async function collectCascadeSurvivors(
       const { data } = await supabase.from("po_items").select("pr_item_id").eq("po_id", docId);
       await addMrItemsOfPrItems((data || []).map((r: any) => r.pr_item_id).filter(Boolean));
     } else if (docType === "receive") {
-      const { data: ri } = await supabase.from("receives").select("po_id").eq("id", docId).maybeSingle();
-      if (ri?.po_id) {
-        out.poIds.push(ri.po_id);
-        out.prIds.push(...(await fetchPoSourcePrIds(supabase, ri.po_id)));
-        out.soIds.push(...(await fetchPoSoIds(supabase, ri.po_id)));
-      }
       const { data } = await supabase
         .from("receive_items")
-        .select("po_items(pr_item_id)")
+        .select("po_id, po_items(pr_item_id)")
         .eq("ri_id", docId);
+      for (const poId of new Set<number>((data || []).map((r: any) => r.po_id).filter(Boolean))) {
+        out.poIds.push(poId);
+        out.prIds.push(...(await fetchPoSourcePrIds(supabase, poId)));
+        out.soIds.push(...(await fetchPoSoIds(supabase, poId)));
+      }
       await addMrItemsOfPrItems(
         (data || [])
           .map((r: any) => (Array.isArray(r.po_items) ? r.po_items[0] : r.po_items)?.pr_item_id)

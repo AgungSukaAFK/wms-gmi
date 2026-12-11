@@ -116,7 +116,7 @@ async function addReceiveStock(
 export async function applyReceiveCompletion(supabase: any, receiveId: number) {
   const { data: ri } = await supabase
     .from("receives")
-    .select("id, po_id, ri_kode")
+    .select("id, ri_kode")
     .eq("id", receiveId)
     .single();
 
@@ -203,7 +203,10 @@ export async function applyReceiveCompletion(supabase: any, receiveId: number) {
   if ((stockRes as any)?.error) return { error: (stockRes as any).error };
 
   // po_receive_status + po_status (completed) + completion PR sumber.
-  await syncPoReceiveAndCompletion(supabase, ri.po_id);
+  // Berurutan: dua PO di RI ini bisa berbagi PR yang sama, dan completion PR
+  // harus dihitung setelah status PO yang terakhir ter-update.
+  const poIds = new Set<number>(receiveItems.map((i: any) => i.po_id).filter(Boolean));
+  for (const poId of poIds) await syncPoReceiveAndCompletion(supabase, poId);
 
   // RI yang mendarat langsung di gudang MR: kredit pemenuhan MR.
   const lineage = await resolveReceiveItemsMrLineage(

@@ -12,6 +12,7 @@ import {
   applyPrCompletionStatus,
   applyPrConversionStatus,
   fetchMrItemPrConvertedQty,
+  poHasActiveReceive,
   fetchPoItemPendingReceiveQty,
   fetchPoSourcePrIds,
   syncPoReceiveAndCompletion,
@@ -1268,25 +1269,16 @@ type ReceiveItemInput = {
 
 /**
  * Validasi item RI di server (dipakai create & revisi RI ditolak). Data item
- * (part, satuan, MR) ditimpa dari po_items -- jangan percaya payload client.
+ * (PO, part, satuan, MR) ditimpa dari po_items -- jangan percaya payload client.
+ * Satu RI boleh berisi item dari beberapa PO; `allowedPoIds` (mode revisi)
+ * membatasi PO yang boleh dipakai.
  * Mengembalikan pesan error, atau null kalau valid.
  */
 async function _validateReceiveItems(
   supabase: any,
-  poId: number,
   items: ReceiveItemInput[],
+  allowedPoIds?: number[],
 ): Promise<string | null> {
-  const { data: poHeader } = await supabase
-    .from("pos")
-    .select("po_jenis, cabang_id, po_status")
-    .eq("id", poId)
-    .maybeSingle();
-  if (!poHeader) return "PO tidak ditemukan.";
-  // 'closed' = ada item yang dibatalkan; item lain yang masih aktif tetap
-  // bisa diterima (qty item batal sudah = qty diterima, jadi sisanya 0).
-  if (!isPoReceivable(poHeader.po_status)) {
-    return `PO berstatus ${poHeader.po_status}, tidak bisa diterima.`;
-  }
   if (!items?.length) return "Tidak ada item yang diterima.";
 
   // Validasi qty per item PO: data item diambil dari po_items (bukan payload),
@@ -1308,12 +1300,29 @@ async function _validateReceiveItems(
     .select("id, po_id, part_id, part_number, part_name, satuan, qty, qty_received, mr_id, pr_item_id, so_item_id")
     .in("id", poItemIds);
   const poItemById = new Map((poItemRows || []).map((r: any) => [r.id, r]));
+
+  const { data: poRows } = await supabase
+    .from("pos")
+    .select("id, po_kode, po_jenis, cabang_id, po_status")
+    .in("id", Array.from(new Set((poItemRows || []).map((r: any) => r.po_id))));
+  const poById = new Map<number, any>((poRows || []).map((p: any) => [p.id, p]));
+  for (const po of poById.values()) {
+    // 'closed' = ada item yang dibatalkan; item lain yang masih aktif tetap
+    // bisa diterima (qty item batal sudah = qty diterima, jadi sisanya 0).
+    if (!isPoReceivable(po.po_status)) {
+      return `PO ${po.po_kode} berstatus ${po.po_status}, tidak bisa diterima.`;
+    }
+  }
+
   const pending = await fetchPoItemPendingReceiveQty(supabase, poItemIds);
   const requested = new Map<number, number>();
   for (const item of items) {
     const pi: any = poItemById.get(Number(item.po_item_id));
-    if (!pi || pi.po_id !== poId) {
-      return `Item ${item.part_number} bukan bagian dari PO ini.`;
+    if (!pi || !poById.has(pi.po_id)) {
+      return `Item PO untuk ${item.part_number} tidak ditemukan.`;
+    }
+    if (allowedPoIds && !allowedPoIds.includes(pi.po_id)) {
+      return `Item ${pi.part_number} bukan bagian dari PO di RI ini.`;
     }
     item.po_id = pi.po_id;
     item.part_id = pi.part_id;
@@ -1328,7 +1337,7 @@ async function _validateReceiveItems(
     const sisa =
       (Number(pi.qty) || 0) - (Number(pi.qty_received) || 0) - (pending.get(poItemId) || 0);
     if (qty > sisa) {
-      return `Qty terima ${pi.part_number} (${qty}) melebihi sisa PO yang belum diterima (${Math.max(0, sisa)}, sudah termasuk RI lain yang masih menunggu approval).`;
+      return `Qty terima ${pi.part_number} (${qty}) melebihi sisa PO ${poById.get(pi.po_id)?.po_kode} yang belum diterima (${Math.max(0, sisa)}, sudah termasuk RI lain yang masih menunggu approval).`;
     }
   }
 
@@ -1340,9 +1349,10 @@ async function _validateReceiveItems(
   let nonPrCabang: { id: number; nama_cabang: string } | null | undefined;
   for (const item of items) {
     const pi: any = poItemById.get(Number(item.po_item_id));
-    const lock = poItemReceiveLock(poHeader, pi);
-    if (lock === "so" && Number(item.cabang_penerima_id) !== Number(poHeader.cabang_id)) {
-      return `Barang ${pi.part_number} (item SO) wajib diterima di gudang penerima PO.`;
+    const po = poById.get(pi.po_id);
+    const lock = poItemReceiveLock(po, pi);
+    if (lock === "so" && Number(item.cabang_penerima_id) !== Number(po.cabang_id)) {
+      return `Barang ${pi.part_number} (item SO) wajib diterima di gudang penerima PO ${po.po_kode}.`;
     }
     if (lock === "non_pr") {
       if (nonPrCabang === undefined) nonPrCabang = await resolveNonPrReceiveCabang(supabase);
@@ -1358,10 +1368,13 @@ async function _validateReceiveItems(
 
 /**
  * RECEIVE (Goods Receipt) SERVICES
+ *
+ * Satu RI bisa berisi item dari beberapa PO. Sumber kebenaran PO =
+ * receive_items.po_id; receives.po_id cuma menyimpan PO pertama (kolomnya
+ * NOT NULL), sama seperti pos.pr_id untuk PO multi-PR.
  */
 export async function createReceive(data: {
   ri_kode: string;
-  po_id: number;
   cabang_id: number;
   ri_pic: string;
   ri_pic_id?: string;
@@ -1388,7 +1401,7 @@ export async function createReceive(data: {
     return { error: "Kode Receive wajib diisi manual." };
   }
 
-  const itemsInvalid = await _validateReceiveItems(supabase, data.po_id, data.items);
+  const itemsInvalid = await _validateReceiveItems(supabase, data.items);
   if (itemsInvalid) return { error: itemsInvalid };
 
   const { data: existingRi } = await supabase
@@ -1431,7 +1444,7 @@ export async function createReceive(data: {
     .insert([
       {
         ri_kode: riKode,
-        po_id: data.po_id,
+        po_id: data.items[0].po_id,
         cabang_id: data.cabang_id,
         ri_pic: data.ri_pic,
         ri_pic_id: data.ri_pic_id ?? null,
@@ -1708,7 +1721,7 @@ export async function rejectReceive(
  *
  * RI berstatus rejected boleh direvisi oleh pembuat RI, PIC RI, atau
  * moderator/admin: tanggal, keterangan, dan item (qty, gudang penerima,
- * tambah/hapus item dari PO yang sama). Kode RI & PO tetap. Setelah disimpan,
+ * tambah/hapus item dari PO yang sudah ada di RI). Kode RI & daftar PO tetap. Setelah disimpan,
  * status kembali open dan alur approval diulang dari step pertama (template
  * yang sama). Snapshot ronde yang ditolak dicatat di receive_revisions.
  */
@@ -1750,13 +1763,6 @@ export async function reviseRejectedReceive(
     };
   }
 
-  const items: ReceiveItemInput[] = (payload.items || []).map((i) => ({
-    ...i,
-    po_id: ri.po_id,
-  }));
-  const itemsInvalid = await _validateReceiveItems(supabase, ri.po_id, items);
-  if (itemsInvalid) return { error: itemsInvalid };
-
   const { data: oldItems } = await supabase
     .from("receive_items")
     .select(
@@ -1764,6 +1770,13 @@ export async function reviseRejectedReceive(
     )
     .eq("ri_id", riId)
     .order("id");
+
+  const items: ReceiveItemInput[] = (payload.items || []).map((i) => ({ ...i }));
+  const itemsInvalid = await _validateReceiveItems(supabase, items, [
+    ri.po_id,
+    ...(oldItems || []).map((i: any) => i.po_id),
+  ]);
+  if (itemsInvalid) return { error: itemsInvalid };
 
   // Approval ulang dari awal: bangun ulang dari template RI (ikut perubahan
   // template terbaru); kalau template sudah tidak valid, reset ronde lama.
@@ -1882,7 +1895,7 @@ export async function reviseRejectedReceive(
   const { error: insErr } = await supabase.from("receive_items").insert(
     items.map((item) => ({
       ri_id: riId,
-      po_id: ri.po_id,
+      po_id: item.po_id,
       mr_id: item.mr_id ?? null,
       part_id: item.part_id,
       part_number: item.part_number,
@@ -2809,12 +2822,7 @@ export async function deletePO(poId: number) {
     };
   }
   // RI yang masih menunggu approval juga dihitung "ada penerimaan".
-  const { count: riCount } = await supabase
-    .from("receives")
-    .select("id", { count: "exact", head: true })
-    .eq("po_id", poId)
-    .neq("ri_status", "rejected");
-  if (riCount && riCount > 0) {
+  if (await poHasActiveReceive(supabase, poId)) {
     return {
       error: "PO tidak bisa dihapus karena sudah ada dokumen Receive Item (termasuk yang masih menunggu approval).",
     };

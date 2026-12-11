@@ -116,7 +116,7 @@ export const flows: Flow[] = [
         title: "Terima Barang (Receive Item)",
         who: "Warehouse",
         input: [
-          "Pilih PO, isi qty yang benar-benar diterima.",
+          "Pilih PO (bisa lebih dari satu), isi qty yang benar-benar diterima.",
           "Pilih gudang penerima untuk setiap item.",
           "Pilih alur approval.",
         ],

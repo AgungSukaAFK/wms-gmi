@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { fetchPrItemConvertedQty, isPrItemRejected } from "@/lib/pr-po-coverage";
 import {
+  poHasActiveReceive,
   fetchPoItemPendingReceiveQty,
   syncPoReceiveAndCompletion,
   refreshPrStatuses,
@@ -971,12 +972,7 @@ async function checkApproverEditAccess(
   if (po.po_jenis === "konsinyasi") {
     return "PO Rekonsil Konsinyasi tidak bisa diedit.";
   }
-  const { count } = await supabase
-    .from("receives")
-    .select("id", { count: "exact", head: true })
-    .eq("po_id", po.id)
-    .neq("ri_status", "rejected");
-  if (count && count > 0) {
+  if (await poHasActiveReceive(supabase, po.id)) {
     return "PO sudah memiliki dokumen Receive Item, tidak bisa diedit approver lagi.";
   }
   return null;
