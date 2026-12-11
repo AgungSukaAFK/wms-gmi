@@ -1270,7 +1270,7 @@ type ReceiveItemInput = {
 /**
  * Validasi item RI di server (dipakai create & revisi RI ditolak). Data item
  * (PO, part, satuan, MR) ditimpa dari po_items -- jangan percaya payload client.
- * Satu RI boleh berisi item dari beberapa PO; `allowedPoIds` (mode revisi)
+ * Satu RI hanya boleh berisi item dari 1 PO; `allowedPoIds` (mode revisi)
  * membatasi PO yang boleh dipakai.
  * Mengembalikan pesan error, atau null kalau valid.
  */
@@ -1306,6 +1306,10 @@ async function _validateReceiveItems(
     .select("id, po_kode, po_jenis, cabang_id, po_status")
     .in("id", Array.from(new Set((poItemRows || []).map((r: any) => r.po_id))));
   const poById = new Map<number, any>((poRows || []).map((p: any) => [p.id, p]));
+  if (poById.size > 1) {
+    const kodes = Array.from(poById.values(), (p) => p.po_kode).join(", ");
+    return `Satu RI hanya boleh berisi barang dari 1 PO (ditemukan: ${kodes}). Buat RI terpisah untuk tiap PO.`;
+  }
   for (const po of poById.values()) {
     // 'closed' = ada item yang dibatalkan; item lain yang masih aktif tetap
     // bisa diterima (qty item batal sudah = qty diterima, jadi sisanya 0).
@@ -1369,9 +1373,9 @@ async function _validateReceiveItems(
 /**
  * RECEIVE (Goods Receipt) SERVICES
  *
- * Satu RI bisa berisi item dari beberapa PO. Sumber kebenaran PO =
- * receive_items.po_id; receives.po_id cuma menyimpan PO pertama (kolomnya
- * NOT NULL), sama seperti pos.pr_id untuk PO multi-PR.
+ * Satu RI = 1 PO (gudang penerima boleh berbeda per item). Pembaca data RI
+ * tetap memakai receive_items.po_id, karena RI yang dibuat saat multi-PO
+ * sempat aktif (2026-12-11) bisa berisi beberapa PO.
  */
 export async function createReceive(data: {
   ri_kode: string;
@@ -1721,7 +1725,8 @@ export async function rejectReceive(
  *
  * RI berstatus rejected boleh direvisi oleh pembuat RI, PIC RI, atau
  * moderator/admin: tanggal, keterangan, dan item (qty, gudang penerima,
- * tambah/hapus item dari PO yang sudah ada di RI). Kode RI & daftar PO tetap. Setelah disimpan,
+ * tambah/hapus item dari PO yang sama). Kode RI & PO tetap; RI lama yang
+ * berisi beberapa PO harus disisakan 1 PO saat direvisi. Setelah disimpan,
  * status kembali open dan alur approval diulang dari step pertama (template
  * yang sama). Snapshot ronde yang ditolak dicatat di receive_revisions.
  */
@@ -1852,6 +1857,7 @@ export async function reviseRejectedReceive(
     .from("receives")
     .update({
       ri_status: "open",
+      po_id: items[0].po_id,
       approvals: approvals as any,
       rejection_reason: null,
       completed_at: null,
@@ -1879,6 +1885,7 @@ export async function reviseRejectedReceive(
       .from("receives")
       .update({
         ri_status: "rejected",
+        po_id: ri.po_id,
         approvals: oldApprovals as any,
         rejection_reason: ri.rejection_reason,
         ri_tanggal: ri.ri_tanggal,

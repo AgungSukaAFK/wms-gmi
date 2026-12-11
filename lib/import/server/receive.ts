@@ -47,17 +47,18 @@ export const receiveHandler: ImportHandler = {
         for (const r of list) results.push(ok(r.row, "skip", "No RI sudah ada di WMS", code));
         continue;
       }
+      const poCode = str(list[0].values.po_kode)!;
+      const po = poByCode.get(keyOf(poCode));
+      const docErr = !po ? `PO ${poCode} tidak ditemukan` : !["approved", "closed"].includes(po.po_status) ? `PO ${po.po_kode} berstatus ${po.po_status} (harus approved)` : null;
+      if (docErr) {
+        for (const r of list) results.push(fail(r.row, docErr, code));
+        continue;
+      }
+      const items = poItems.filter((i) => i.po_id === po.id);
       const allocs: Alloc[] = [];
       const rowRes: ImportRowResult[] = [];
       const before = new Map(allocated);
       for (const r of list) {
-        // PO per baris: 1 RI boleh berisi barang dari beberapa PO.
-        const poCode = str(r.values.po_kode)!;
-        const po = poByCode.get(keyOf(poCode));
-        if (!po || !["approved", "closed"].includes(po.po_status)) {
-          rowRes.push(fail(r.row, !po ? `PO ${poCode} tidak ditemukan` : `PO ${po.po_kode} berstatus ${po.po_status} (harus approved)`, code));
-          continue;
-        }
         const pn = str(r.values.part_number)!;
         const qty = num(r.values.qty)!;
         const gName = str(r.values.gudang_penerima);
@@ -66,7 +67,7 @@ export const receiveHandler: ImportHandler = {
           rowRes.push(fail(r.row, gName ? `Gudang “${gName}” tidak ada di master Cabang` : "PO tidak punya gudang; isi Gudang Penerima", code));
           continue;
         }
-        const cands = poItems.filter((i) => i.po_id === po.id && looseKey(i.part_number) === looseKey(pn));
+        const cands = items.filter((i) => looseKey(i.part_number) === looseKey(pn));
         if (!cands.length) {
           rowRes.push(fail(r.row, `Part ${pn} tidak ada di PO ${po.po_kode}`, code));
           continue;
@@ -106,8 +107,6 @@ export const receiveHandler: ImportHandler = {
         continue;
       }
       results.push(...rowRes);
-      // Header RI (lokasi untuk approval) mengikuti PO baris pertama.
-      const po = poByCode.get(keyOf(str(list[0].values.po_kode)!));
       plans.push({ code, po, rows: list.map((r) => r.row), allocs, tanggal: String(list[0].values.ri_tanggal), ket: str(list[0].values.ri_keterangan) });
     }
 
@@ -128,7 +127,7 @@ export const receiveHandler: ImportHandler = {
           part_name: pi.part_name,
           satuan: pi.satuan,
           qty: a.qty,
-          po_id: pi.po_id,
+          po_id: plan.po.id,
           mr_id: pi.mr_id ?? null,
           po_item_id: pi.id,
           cabang_penerima_id: a.cabang_id,

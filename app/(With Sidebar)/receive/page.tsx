@@ -42,6 +42,7 @@ import {
   ExcelDownloadMenu,
   type ExcelDownloadMode,
 } from "@/components/excel-download-menu";
+import { LokasiBadges } from "@/components/lokasi-badges";
 import { StatusBadge } from "@/components/status-badge";
 import { orIlikePattern } from "@/lib/supabase/search-filter";
 import {
@@ -61,7 +62,6 @@ import {
   PackageCheck,
   Calendar,
   User,
-  Building2,
   ArrowUpDown,
   ShoppingCart,
   Package,
@@ -90,6 +90,8 @@ const RECEIVE_SORT_COLUMNS: Record<string, string> = {
   ri_tanggal: "ri_tanggal",
   ri_pic: "ri_pic",
   ri_status: "ri_status",
+  // Computed column: fungsi SQL public.ri_gudang_penerima(receives).
+  lokasi_diterima: "ri_gudang_penerima",
 };
 
 // Harus sama dengan kolom yang dicari di buildFilteredRiQuery.
@@ -114,7 +116,7 @@ const RI_COLUMNS = [
   { id: "ri_tanggal", label: "Tanggal", sortDirection: "desc", className: `w-36 ${RI_HEAD_CLASS}` },
   { id: "po", label: "No. PO", className: `w-36 ${RI_HEAD_CLASS}` },
   { id: "lokasi_sumber", label: "Lokasi Sumber (PO)", className: `w-44 ${RI_HEAD_CLASS}` },
-  { id: "lokasi_diterima", label: "Lokasi Diterima", className: `w-44 ${RI_HEAD_CLASS}` },
+  { id: "lokasi_diterima", label: "Lokasi Diterima", sortDirection: "asc", className: `w-44 ${RI_HEAD_CLASS}` },
   { id: "ri_pic", label: "PIC", sortDirection: "asc", className: RI_HEAD_CLASS },
   { id: "ri_status", label: "Status", sortDirection: "asc", className: `text-center w-28 ${RI_HEAD_CLASS}` },
   { id: "items", label: "Items", className: `text-center w-24 ${RI_HEAD_CLASS}` },
@@ -125,8 +127,9 @@ type RiColumnId = (typeof RI_COLUMNS)[number]["id"];
 const uniqNames = (names: (string | null | undefined)[]) =>
   Array.from(new Set(names.filter((n): n is string => Boolean(n))));
 
-// Satu RI bisa berisi item dari beberapa PO dan mendarat di beberapa gudang,
-// jadi PO & lokasi diambil dari item. Header RI hanya cadangan untuk RI lama
+// Satu RI = 1 PO, tapi itemnya bisa mendarat di beberapa gudang (dan RI yang
+// dibuat saat multi-PO sempat aktif bisa berisi beberapa PO), jadi PO & lokasi
+// diambil dari item. Header RI hanya cadangan untuk RI lama
 // tanpa gudang penerima per item (pra-revisi 2026-09-24).
 const riPoKodes = (ri: any) =>
   uniqNames([
@@ -139,28 +142,13 @@ const riLokasiSumber = (ri: any) => {
   const names = uniqNames((ri.receive_items || []).map((i: any) => poLokasi(i.pos)));
   return names.length ? names : uniqNames([ri.cabang?.nama_cabang]);
 };
+// Urut abjad, sama dengan hasil ri_gudang_penerima yang dipakai untuk sort.
 const riLokasiDiterima = (ri: any) => {
   const names = uniqNames(
     (ri.receive_items || []).map((i: any) => i.penerima?.nama_cabang),
-  );
+  ).sort((a, b) => a.localeCompare(b));
   return names.length ? names : uniqNames([ri.cabang?.nama_cabang]);
 };
-
-function LokasiBadges({ names }: { names: string[] }) {
-  if (names.length === 0) return <span className="text-xs text-muted-foreground">-</span>;
-  return (
-    <div className="flex flex-col items-start gap-1">
-      {names.map((name) => (
-        <Badge key={name} variant="outline" className="max-w-full gap-1 text-[10px] font-semibold">
-          <Building2 className="h-3 w-3 shrink-0 text-muted-foreground" />
-          <span className="truncate" title={name}>
-            {name}
-          </span>
-        </Badge>
-      ))}
-    </div>
-  );
-}
 
 export default function ReceiveItemPage() {
   const supabase = createClient();
@@ -337,9 +325,14 @@ export default function ReceiveItemPage() {
 
     const { data, count, error } = await buildFilteredRiQuery()
       .order(sortField, { ascending })
+      // Banyak RI bernilai sama (gudang, status): id menjaga urutan antar
+      // halaman tetap stabil.
+      .order("id", { ascending: false })
       .range(from, to);
 
-    if (!error) {
+    if (error) {
+      toast.error(`Gagal memuat data Receive: ${error.message}`);
+    } else {
       setReceives(data || []);
       setTotalCount(count || 0);
     }
@@ -953,6 +946,8 @@ export default function ReceiveItemPage() {
                   <SelectContent className="rounded-md">
                     <SelectItem value="newest">Terbaru Dibuat</SelectItem>
                     <SelectItem value="oldest">Terlama Dibuat</SelectItem>
+                    <SelectItem value="lokasi_diterima_asc">Gudang Penerima A–Z</SelectItem>
+                    <SelectItem value="lokasi_diterima_desc">Gudang Penerima Z–A</SelectItem>
                   </SelectContent>
                 </Select>
               </FilterField>

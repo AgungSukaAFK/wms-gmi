@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/table";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { LokasiBadges } from "@/components/lokasi-badges";
 import {
   Plus,
   ShoppingCart,
@@ -128,6 +129,17 @@ const PO_COLUMNS = [
   { id: "po_tanggal", label: "Tanggal Dokumen", sortDirection: "desc", className: `text-right pr-6 ${PO_HEAD_CLASS}` },
 ] as const satisfies readonly ReorderableColumn[];
 type PoColumnId = (typeof PO_COLUMNS)[number]["id"];
+
+// Gudang tempat barang PO mendarat: gabungan semua RI-nya (termasuk yang masih
+// menunggu approval), kecuali RI yang ditolak. RI lama tanpa gudang per item
+// memakai lokasi header RI.
+const poGudangPenerima = (po: any): string[] => {
+  const names = (po.penerimaan || [])
+    .filter((i: any) => i.receives?.ri_status !== "rejected")
+    .map((i: any) => i.penerima?.nama_cabang || i.receives?.cabang?.nama_cabang)
+    .filter(Boolean) as string[];
+  return Array.from(new Set(names)).sort((a, b) => a.localeCompare(b));
+};
 
 export default function POListPage() {
   const supabase = createClient();
@@ -266,7 +278,11 @@ export default function POListPage() {
           cabang(nama_cabang),
           profiles(nama)
         ),
-        po_items(id, vendor_id, vendors(vendor_name))${filterEmbeds}
+        po_items(id, vendor_id, vendors(vendor_name)),
+        penerimaan:receive_items(
+          penerima:cabang_penerima_id(nama_cabang),
+          receives(ri_status, cabang(nama_cabang))
+        )${filterEmbeds}
       `,
       { count: "exact" },
     );
@@ -859,12 +875,19 @@ export default function POListPage() {
             </div>
           </TableCell>
         );
-      case "po_receive_status":
+      case "po_receive_status": {
+        const gudangPenerima = poGudangPenerima(po);
         return (
           <TableCell className="text-center">
-            {getReceiveStatusBadge(po.po_receive_status)}
+            <div className="flex flex-col items-center gap-1">
+              {getReceiveStatusBadge(po.po_receive_status)}
+              {gudangPenerima.length > 0 && (
+                <LokasiBadges names={gudangPenerima} className="items-center" />
+              )}
+            </div>
           </TableCell>
         );
+      }
       case "po_tanggal":
         return (
           <TableCell className="text-right pr-6">

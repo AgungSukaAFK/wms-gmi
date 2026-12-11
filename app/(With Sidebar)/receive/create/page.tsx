@@ -25,7 +25,6 @@ import {
   Calendar,
   Loader2,
   Check,
-  X,
   CheckCircle2,
   User,
   ShoppingCart,
@@ -135,10 +134,11 @@ export default function CreateReceivePage() {
   const [poSearch, setPoSearch] = useState("");
   const [debouncedPoSearch] = useDebounce(poSearch, 300);
   const [poPopoverOpen, setPoPopoverOpen] = useState(false);
-  // Satu RI bisa menerima barang dari beberapa PO; urutan = urutan dipilih.
+  // Satu RI = 1 PO. Array hanya untuk revisi RI lama yang dibuat saat
+  // multi-PO sempat aktif; revisinya wajib menyisakan 1 PO.
   const [selectedPos, setSelectedPos] = useState<any[]>([]);
   // PO yang itemnya sedang dimuat (mencegah klik dobel).
-  const [loadingPoIds, setLoadingPoIds] = useState<number[]>([]);
+  const [loadingPoId, setLoadingPoId] = useState<number | null>(null);
   const [templates, setTemplates] = useState<any[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
 
@@ -293,16 +293,15 @@ export default function CreateReceivePage() {
     setLoading(false);
   };
 
-  const removePo = (poId: number) => {
-    setSelectedPos((prev) => prev.filter((p) => p.id !== poId));
-    setItems((prev) => prev.filter((i) => i.po_id !== poId));
-  };
+  // Memilih PO lain mengganti PO sebelumnya beserta itemnya.
+  const selectPo = async (po: any) => {
+    if (loadingPoId !== null) return;
+    if (selectedPos.some((p) => p.id === po.id)) {
+      setPoPopoverOpen(false);
+      return;
+    }
 
-  const togglePo = async (po: any) => {
-    if (loadingPoIds.includes(po.id)) return;
-    if (selectedPos.some((p) => p.id === po.id)) return removePo(po.id);
-
-    setLoadingPoIds((prev) => [...prev, po.id]);
+    setLoadingPoId(po.id);
     try {
       const poItems = await fetchReceivableItems(po);
       if (!poItems) return;
@@ -312,10 +311,11 @@ export default function CreateReceivePage() {
         );
         return;
       }
-      setSelectedPos((prev) => [...prev, po]);
-      setItems((prev) => [...prev, ...poItems]);
+      setSelectedPos([po]);
+      setItems(poItems);
+      setPoPopoverOpen(false);
     } finally {
-      setLoadingPoIds((prev) => prev.filter((id) => id !== po.id));
+      setLoadingPoId(null);
     }
   };
 
@@ -451,6 +451,10 @@ export default function CreateReceivePage() {
       return toast.error("Tidak ada item yang akan diterima (qty = 0 semua)");
     if (activeItems.some((i) => !i.cabang_penerima_id))
       return toast.error("Gudang penerima wajib dipilih untuk setiap item.");
+    if (new Set(activeItems.map((i) => i.po_id)).size > 1)
+      return toast.error(
+        "Satu RI hanya boleh berisi barang dari 1 PO. Set qty 0 untuk item PO lainnya.",
+      );
 
     setSubmitting(true);
     try {
@@ -495,23 +499,15 @@ export default function CreateReceivePage() {
     if (activeItems.some((i) => !i.cabang_penerima_id))
       return toast.error("Gudang penerima wajib dipilih untuk setiap item.");
 
-    const kosong = selectedPos.filter(
-      (po) => !activeItems.some((i) => i.po_id === po.id),
-    );
-    if (kosong.length > 0)
-      return toast.error(
-        `Tidak ada item yang diterima dari ${kosong.map((p) => p.po_kode).join(", ")}. Isi qty-nya atau hapus PO tersebut.`,
-      );
-
-    // Header RI (lokasi untuk alur approval) mengikuti PO pertama.
-    const firstPo = selectedPos[0];
+    // Header RI (lokasi untuk alur approval) mengikuti PO.
+    const po = selectedPos[0];
 
     setSubmitting(true);
     try {
       const result = await createReceive({
         ri_kode: riKode,
         cabang_id:
-          firstPo.prs?.cabang_id ?? firstPo.cabang_id ?? userProfile?.cabang_id,
+          po.prs?.cabang_id ?? po.cabang_id ?? userProfile?.cabang_id,
         ri_pic: userProfile?.nama || "",
         ri_pic_id: userProfile?.id || undefined,
         ri_tanggal: riTanggal,
@@ -737,12 +733,12 @@ export default function CreateReceivePage() {
                     >
                       <Search className="h-3.5 w-3.5 text-muted-foreground" />
                       {selectedPos.length > 0 ? (
-                        <span className="text-foreground">
-                          {selectedPos.length} PO dipilih
+                        <span className="truncate text-foreground">
+                          {selectedPos.map((po) => po.po_kode).join(", ")}
                         </span>
                       ) : (
                         <span className="text-muted-foreground">
-                          Cari Kode PO (bisa lebih dari satu)...
+                          Cari Kode PO...
                         </span>
                       )}
                     </Button>
@@ -768,10 +764,10 @@ export default function CreateReceivePage() {
                             <CommandItem
                               key={po.id}
                               value={po.po_kode}
-                              onSelect={() => togglePo(po)}
+                              onSelect={() => selectPo(po)}
                               className="gap-3 py-3"
                             >
-                              {loadingPoIds.includes(po.id) ? (
+                              {loadingPoId === po.id ? (
                                 <Loader2 className="h-4 w-4 animate-spin text-muted-foreground shrink-0" />
                               ) : selectedPos.some((p) => p.id === po.id) ? (
                                 <Check className="h-4 w-4 text-primary shrink-0" />
@@ -807,28 +803,12 @@ export default function CreateReceivePage() {
                   </PopoverContent>
                 </Popover>
               </div>
-              {selectedPos.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 pl-6">
-                  {selectedPos.map((po) => (
-                    <Badge
-                      key={po.id}
-                      variant="secondary"
-                      className="gap-1 text-[10px] font-bold"
-                    >
-                      {po.po_kode}
-                      {!isRevision && (
-                        <button
-                          type="button"
-                          aria-label={`Hapus ${po.po_kode}`}
-                          className="rounded-sm text-muted-foreground hover:text-destructive"
-                          onClick={() => removePo(po.id)}
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      )}
-                    </Badge>
-                  ))}
-                </div>
+              {selectedPos.length > 1 && (
+                <p className="pl-6 text-xs font-medium text-warning">
+                  RI ini berisi {selectedPos.length} PO, sedangkan satu RI hanya
+                  boleh 1 PO. Set qty 0 untuk semua item PO lainnya sebelum
+                  menyimpan, lalu buat RI terpisah untuk PO tersebut.
+                </p>
               )}
             </div>
 
@@ -874,7 +854,7 @@ export default function CreateReceivePage() {
               <div className="flex flex-col items-center gap-2 py-10 text-muted-foreground">
                 <AlertCircle className="h-8 w-8 opacity-30" />
                 <p className="text-xs font-medium">
-                  Semua item pada PO yang dipilih sudah diterima penuh.
+                  Semua item pada PO ini sudah diterima penuh.
                 </p>
               </div>
             ) : (
