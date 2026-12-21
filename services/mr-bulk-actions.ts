@@ -5,6 +5,7 @@
 //  - Edit jalur approval massal: tahap setelah pembuat diganti, approval diulang.
 //  - Due date massal (set tanggal / geser +/- hari), Unfreeze/Reset massal,
 //    dan ubah Kategori massal.
+// Plus Edit No MR (per dokumen) lewat RPC rename_mr_kode.
 // Setiap MR yang berubah tercatat di moderator_edit_logs (doc_type 'mr').
 
 import { createClient } from "@/lib/supabase/server";
@@ -797,6 +798,51 @@ export async function bulkUpdateMRKategori(
   revalidatePath("/mr");
   for (const id of touched) revalidatePath(`/mr/${id}`);
   return { success: true, results };
+}
+
+// ============================================================
+// EDIT NO MR
+// ============================================================
+
+/**
+ * Ganti No MR (mr_kode) satu dokumen (moderator), MR biasa maupun Scheduled.
+ * Dokumen lain membaca kode lewat FK jadi otomatis ikut; referensi teks
+ * (BYPASS-<kode> di riwayat stok, notifikasi) disinkronkan oleh RPC
+ * rename_mr_kode dalam satu transaksi, sekaligus mencatat riwayat moderator.
+ */
+export async function renameMrKode(
+  mrId: number,
+  newKode: string,
+  reason: string,
+): Promise<{ error: string } | { success: true; changed: boolean; old_kode: string; new_kode: string }> {
+  const supabase = await createClient();
+  const auth = await requireModerator(supabase);
+  if ("error" in auth) return { error: auth.error as string };
+
+  const kode = (newKode || "").trim();
+  if (!kode) return { error: "No MR baru wajib diisi." };
+  if (!(reason || "").trim()) return { error: "Alasan wajib diisi." };
+
+  const { data, error } = await supabase.rpc("rename_mr_kode" as any, {
+    p_mr_id: mrId,
+    p_new_kode: kode,
+    p_reason: reason.trim(),
+  } as any);
+  if (error) return { error: error.message };
+
+  const res = (data || {}) as { changed?: boolean; old_kode?: string; new_kode?: string };
+  revalidatePath("/mr");
+  revalidatePath(`/mr/${mrId}`);
+  revalidatePath("/mr/scheduled");
+  revalidatePath(`/mr/scheduled/${mrId}`);
+  revalidatePath("/share-stock");
+  revalidatePath("/pr");
+  return {
+    success: true,
+    changed: !!res.changed,
+    old_kode: res.old_kode || "",
+    new_kode: res.new_kode || kode,
+  };
 }
 
 // ============================================================

@@ -27,6 +27,7 @@ import {
   AlertTriangle,
   Trash2,
   Ban,
+  Hash,
   Pencil,
   X,
 } from "lucide-react";
@@ -40,6 +41,7 @@ import {
   type BulkFieldMode,
 } from "@/components/mr/bulk-edit-mr-fields-dialog";
 import { BulkMrHistoryDialog } from "@/components/mr/bulk-mr-history-dialog";
+import { EditMrKodeDialog } from "@/components/mr/edit-mr-kode-dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -289,6 +291,7 @@ export default function MaterialRequestPage() {
   // Setelah edit field massal, status (freeze dll) di pilihan jadi basi:
   // pilihan dikosongkan saat dialog ditutup.
   const [bulkFieldDirty, setBulkFieldDirty] = useState(false);
+  const [kodeEditTarget, setKodeEditTarget] = useState<{ id: number; kode: string } | null>(null);
   const selectedList = Object.values(selectedRows);
   const pageAllSelected = mrs.length > 0 && mrs.every((r) => selectedRows[r.id]);
 
@@ -1467,6 +1470,13 @@ export default function MaterialRequestPage() {
                         <DropdownMenuItem onSelect={() => handleRowClick(mr.id)}>
                           <Eye className="mr-2 h-4 w-4" /> Lihat Detail
                         </DropdownMenuItem>
+                        {isModerator && (
+                          <DropdownMenuItem
+                            onSelect={() => setKodeEditTarget({ id: mr.id, kode: mr.mr_kode })}
+                          >
+                            <Hash className="mr-2 h-4 w-4" /> Edit No MR
+                          </DropdownMenuItem>
+                        )}
                         {userProfile?.isModerator && (
                           <DropdownMenuItem
                             className="text-destructive focus:text-destructive"
@@ -1555,6 +1565,22 @@ export default function MaterialRequestPage() {
 
       {isModerator && bulkHistoryOpen && (
         <BulkMrHistoryDialog open onOpenChange={setBulkHistoryOpen} />
+      )}
+
+      {isModerator && kodeEditTarget && (
+        <EditMrKodeDialog
+          open
+          onOpenChange={(o) => !o && setKodeEditTarget(null)}
+          mrId={kodeEditTarget.id}
+          currentKode={kodeEditTarget.kode}
+          onSaved={(newKode) => {
+            const id = kodeEditTarget.id;
+            setSelectedRows((prev) =>
+              prev[id] ? { ...prev, [id]: { ...prev[id], mr_kode: newKode } } : prev,
+            );
+            fetchData();
+          }}
+        />
       )}
 
       {isModerator && bulkCancelOpen && (

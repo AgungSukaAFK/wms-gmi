@@ -39,6 +39,7 @@ import {
   Plus,
   ShieldAlert,
   Factory,
+  Hash,
 } from "lucide-react";
 import { useDebounce } from "use-debounce";
 import {
@@ -79,6 +80,7 @@ import { MRSignatureDialog } from "@/components/mr/mr-signature-dialog";
 import { MrDecisionPreviewDialog } from "@/components/mr/mr-decision-preview-dialog";
 import { EditShareStockAllocationDialog } from "@/components/mr/edit-sharestock-allocation-dialog";
 import { MrFreezePanel } from "@/components/mr/mr-freeze-panel";
+import { EditMrKodeDialog } from "@/components/mr/edit-mr-kode-dialog";
 import { ApprovalFlowEditor } from "@/components/moderator/approval-flow-editor";
 import { ModeratorEditLogPanel } from "@/components/moderator/moderator-edit-log-panel";
 import { CascadeDeleteDialog } from "@/components/moderator/cascade-delete-dialog";
@@ -179,6 +181,7 @@ export default function MRDetailPage({
   const [modApprovals, setModApprovals] = useState<ModeratorApprovalStep[]>([]);
   const [modRejectionReason, setModRejectionReason] = useState("");
   const [modLogRefreshKey, setModLogRefreshKey] = useState(0);
+  const [kodeDialogOpen, setKodeDialogOpen] = useState(false);
   // Edit Alokasi Share Stock — override terpisah dari Moderator Edit di atas
   // (tidak menyentuh mr_status/approval history), khusus untuk MR yang sudah approved.
   const [editShareStockOpen, setEditShareStockOpen] = useState(false);
@@ -1007,6 +1010,16 @@ export default function MRDetailPage({
                 onClick={enterModEditMode}
               >
                 <ShieldAlert className="h-4 w-4" /> Moderator Edit
+              </Button>
+            )}
+            {isModerator && !editMode && !modEditMode && mr && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="gap-2 font-semibold"
+                onClick={() => setKodeDialogOpen(true)}
+              >
+                <Hash className="h-4 w-4" /> Edit No MR
               </Button>
             )}
             {isModerator && !editMode && !modEditMode && mr && (
@@ -2148,6 +2161,19 @@ export default function MRDetailPage({
           setModLogRefreshKey((k) => k + 1);
         }}
       />
+
+      {isModerator && kodeDialogOpen && mr && (
+        <EditMrKodeDialog
+          open
+          onOpenChange={setKodeDialogOpen}
+          mrId={Number(mrId)}
+          currentKode={mr.mr_kode}
+          onSaved={() => {
+            setModLogRefreshKey((k) => k + 1);
+            fetchDetails();
+          }}
+        />
+      )}
     </>
   );
 }

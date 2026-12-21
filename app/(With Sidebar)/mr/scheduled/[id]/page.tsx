@@ -34,6 +34,7 @@ import {
   AlertTriangle,
   Snowflake,
   Printer,
+  Hash,
 } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { formatDate, formatDateTime } from "@/lib/utils";
@@ -41,8 +42,10 @@ import { approveMR, rejectMR } from "@/services/procurement-actions";
 import { evaluateMrItemFreezeForMr } from "@/services/freeze-actions";
 import { MRSignatureDialog } from "@/components/mr/mr-signature-dialog";
 import { MrItemFreezePanel } from "@/components/mr/mr-item-freeze-panel";
+import { EditMrKodeDialog } from "@/components/mr/edit-mr-kode-dialog";
 import Link from "next/link";
 import { CascadeDeleteDialog } from "@/components/moderator/cascade-delete-dialog";
+import { ModeratorEditLogPanel } from "@/components/moderator/moderator-edit-log-panel";
 import { useGoBack } from "@/hooks/use-go-back";
 import { StatusBadge } from "@/components/status-badge";
 import { getSessionUser } from "@/lib/supabase/session-user";
@@ -66,6 +69,8 @@ export default function ScheduledMRDetailPage() {
   const [currentUser, setCurrentUser] = useState<any>(null);
   const [submitting, setSubmitting] = useState(false);
   const [isModerator, setIsModerator] = useState(false);
+  const [kodeDialogOpen, setKodeDialogOpen] = useState(false);
+  const [modLogRefreshKey, setModLogRefreshKey] = useState(0);
 
   const [isSignatureDialogOpen, setIsSignatureDialogOpen] = useState(false);
   const [isRejectDialogOpen, setIsRejectDialogOpen] = useState(false);
@@ -211,6 +216,16 @@ export default function ScheduledMRDetailPage() {
                 <Printer className="h-3.5 w-3.5" /> Cetak
               </Button>
             </Link>
+            {isModerator && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="gap-2 font-semibold"
+                onClick={() => setKodeDialogOpen(true)}
+              >
+                <Hash className="h-4 w-4" /> Edit No MR
+              </Button>
+            )}
             {isModerator && (
               <CascadeDeleteDialog
                 docType="mr"
@@ -420,6 +435,16 @@ export default function ScheduledMRDetailPage() {
                 })}
             </div>
           </Content>
+
+          {isModerator && (
+            <Content>
+              <ModeratorEditLogPanel
+                docType="mr"
+                docId={Number(mrId)}
+                refreshKey={modLogRefreshKey}
+              />
+            </Content>
+          )}
         </div>
       </div>
 
@@ -458,6 +483,19 @@ export default function ScheduledMRDetailPage() {
         onOpenChange={setIsSignatureDialogOpen}
         onConfirm={handleApproveConfirm}
       />
+
+      {isModerator && kodeDialogOpen && mr && (
+        <EditMrKodeDialog
+          open
+          onOpenChange={setKodeDialogOpen}
+          mrId={Number(mrId)}
+          currentKode={mr.mr_kode}
+          onSaved={() => {
+            setModLogRefreshKey((k) => k + 1);
+            fetchDetails();
+          }}
+        />
+      )}
     </>
   );
 }

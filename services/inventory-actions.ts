@@ -2210,24 +2210,32 @@ export async function bypassShareStockCompletion(mrItemId: number) {
     return { error: "Item share stock ini sudah selesai / sedang di-bypass." };
   }
 
-  const startedAt = new Date().toISOString();
+  // Rollback lewat id baris, bukan reference_id: No MR bisa diganti moderator
+  // (rename_mr_kode) di tengah proses.
+  let bypassRowIds: number[] = [];
   const rollback = async (message: string) => {
-    await supabase.from("mr_sharestock_bypasses").delete().eq("mr_item_id", mrItemId).eq("reference_id", bypassRef).gte("created_at", startedAt);
+    if (bypassRowIds.length > 0) {
+      await supabase.from("mr_sharestock_bypasses").delete().in("id", bypassRowIds);
+    }
     await syncShareStockStatuses([mrItemId]);
     return { error: message };
   };
 
   // Jejak bypass: dihitung sebagai alokasi terkirim & pemenuhan MR.
-  const { error: recErr } = await supabase.from("mr_sharestock_bypasses").insert(
-    toMove.map((alloc) => ({
-      mr_item_id: mrItemId,
-      source_cabang_id: alloc.source_cabang_id,
-      qty: alloc.remainingQty,
-      reference_id: bypassRef,
-      created_by: user.id,
-    })),
-  );
+  const { data: bypassRows, error: recErr } = await supabase
+    .from("mr_sharestock_bypasses")
+    .insert(
+      toMove.map((alloc) => ({
+        mr_item_id: mrItemId,
+        source_cabang_id: alloc.source_cabang_id,
+        qty: alloc.remainingQty,
+        reference_id: bypassRef,
+        created_by: user.id,
+      })),
+    )
+    .select("id");
   if (recErr) return rollback(`Gagal mencatat bypass: ${recErr.message}`);
+  bypassRowIds = (bypassRows || []).map((r: any) => Number(r.id));
 
   // Pindahkan stok dari tiap sumber ke tujuan (hanya sisa yang belum terkirim
   // lewat delivery normal / bypass sebelumnya) dalam satu transaksi.
