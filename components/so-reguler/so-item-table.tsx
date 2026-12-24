@@ -462,7 +462,7 @@ export function SoItemTable({
             </div>
           )}
         </div>
-        <div className="flex items-center justify-between border-t bg-muted/40 px-3 py-2">
+        {/* <div className="flex items-center justify-between border-t bg-muted/40 px-3 py-2">
           <span className="text-[10px] text-muted-foreground">
             {items.length} barang di SO
           </span>
@@ -472,7 +472,7 @@ export function SoItemTable({
           >
             Barang belum ada? Request Item Baru
           </Link>
-        </div>
+        </div> */}
       </PopoverContent>
     </Popover>
   );

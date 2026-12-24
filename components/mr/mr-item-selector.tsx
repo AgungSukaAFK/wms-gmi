@@ -368,14 +368,14 @@ export function MRItemSelector({
                 </div>
               )}
             </div>
-            <div className="p-2 bg-muted/40 border-t border-border/60 flex justify-center">
+            {/* <div className="p-2 bg-muted/40 border-t border-border/60 flex justify-center">
               <Link
                 href="/request-barang-baru"
                 className="text-[10px] font-medium text-blue-600 hover:underline"
               >
                 Request Item Baru
               </Link>
-            </div>
+            </div> */}
           </PopoverContent>
         </Popover>
       </div>
